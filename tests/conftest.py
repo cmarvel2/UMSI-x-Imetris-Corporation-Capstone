@@ -2,11 +2,10 @@ import os
 import sys
 from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
-from tests.scenarios import FIXTURES, corrected_edi
+from tests.scenarios import scenario_file
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
@@ -23,69 +22,17 @@ def pytest_configure(config):
 
 
 @pytest.fixture
-def scenario_file(tmp_path):
-    def write(name):
-        content = corrected_edi((FIXTURES / f"{name}.edi").read_text(encoding="utf-8"))
-        path = tmp_path / f"{name}.edi"
-        path.write_text(content, encoding="ascii")
-        return path
-
-    return write
-
-
-@pytest.fixture
 def edi834_text():
-    content = (FIXTURES / "clean_family.edi").read_text(encoding="utf-8")
-    content = content.replace("N1*P5*", "QTY*TO*3~\nQTY*ET*1~\nQTY*DT*2~\nN1*P5*", 1)
-    return corrected_edi(content)
-
-
-@pytest.fixture
-def edi834_segments(edi834_text):
-    return [
-        segment.strip("\r\n").split("*")
-        for segment in edi834_text.split("~")
-        if segment.strip("\r\n")
-    ]
-
-
-@pytest.fixture
-def recording_database(monkeypatch):
-    from umsi_x_imetris_corporation_capstone.common import edi_parser
-
-    state = SimpleNamespace(calls=[], events=[], execute_error=None)
-
-    class Cursor:
-        def __enter__(self):
-            return self
-
-        def execute(self, statement, parameters):
-            state.calls.append((statement, parameters))
-            if state.execute_error is not None:
-                raise state.execute_error
-
-        def __exit__(self, exc_type, exc_value, traceback):
-            state.events.append(("cursor_exit", exc_type))
-
-    class Connection:
-        def __enter__(self):
-            return self
-
-        def cursor(self):
-            return Cursor()
-
-        def __exit__(self, exc_type, exc_value, traceback):
-            state.events.append(("connection_exit", exc_type))
-
-    monkeypatch.setattr(edi_parser, "database_connection", Connection)
-    return state
+    family = scenario_file("clean_family").read_text(encoding="ascii")
+    return family.replace(
+        "N1*P5*", "QTY*TO*3~\nQTY*ET*1~\nQTY*DT*2~\nN1*P5*", 1
+    ).replace("SE*32*", "SE*35*")
 
 
 @pytest.fixture
 def postgres_connection(monkeypatch):
     """Use prototype settings from the environment or .env, with rollback."""
-    from umsi_x_imetris_corporation_capstone.common import edi_parser
-    from umsi_x_imetris_corporation_capstone.common.database import database_connection
+    from umsi_x_imetris_corporation_capstone.common import database
 
     # Read only PostgreSQL settings. Exported values take priority over .env.
     settings = {"POSTGRES_HOST": "localhost", "POSTGRES_PORT": "5433"}
@@ -111,28 +58,19 @@ def postgres_connection(monkeypatch):
         if key not in os.environ:
             monkeypatch.setenv(key, value)
 
-    migration = (
-        PROJECT_ROOT / "db" / "migrations" / "V1__create_quarantine_table.sql"
-    ).read_text(encoding="utf-8")
-    create_statement = "CREATE TABLE IF NOT EXISTS quarantine_table"
-    assert migration.count(create_statement) == 1, (
-        "Review test setup for the new migration"
-    )
-    temporary_migration = migration.replace(
-        create_statement, "CREATE TEMP TABLE quarantine_table", 1
-    )
-
     with (
-        database_connection() as connection,
+        database.database_connection() as connection,
         connection.transaction(force_rollback=True),
     ):
         # The session-local table shadows any permanent table of this name.
-        connection.execute(temporary_migration)
+        connection.execute(
+            "CREATE TEMP TABLE quarantine_table (LIKE public.quarantine_table INCLUDING ALL)"
+        )
 
         @contextmanager
         def borrow_test_connection():
             with connection.transaction():
                 yield connection
 
-        monkeypatch.setattr(edi_parser, "database_connection", borrow_test_connection)
+        monkeypatch.setattr(database, "database_connection", borrow_test_connection)
         yield connection

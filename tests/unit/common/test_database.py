@@ -1,3 +1,6 @@
+from contextlib import contextmanager
+from types import SimpleNamespace
+
 import pytest
 
 from umsi_x_imetris_corporation_capstone.common import database
@@ -45,3 +48,29 @@ def test_missing_database_configuration_fails_before_connecting(monkeypatch):
 
     with pytest.raises(KeyError, match="POSTGRES_HOST"):
         database.database_connection()
+
+
+def test_failed_insert_exits_cursor_and_connection_with_the_error(monkeypatch):
+    released = []
+
+    @contextmanager
+    def resource(name, value):
+        try:
+            yield value
+        except RuntimeError:
+            released.append(name)
+            raise
+
+    def fail(*args):
+        raise RuntimeError("database write failed")
+
+    cursor = SimpleNamespace(execute=fail)
+    connection = SimpleNamespace(cursor=lambda: resource("cursor", cursor))
+    monkeypatch.setattr(
+        database, "database_connection", lambda: resource("connection", connection)
+    )
+
+    with pytest.raises(RuntimeError, match="database write failed"):
+        database.quarantine("source.edi", ["Invalid date"])
+
+    assert released == ["cursor", "connection"]

@@ -4,7 +4,11 @@ from uuid import UUID
 
 import pytest
 
-from umsi_x_imetris_corporation_capstone.common import edi_parser
+from tests.scenarios import scenario_file
+from umsi_x_imetris_corporation_capstone.common import database, edi_parser
+from umsi_x_imetris_corporation_capstone.edi_834_pipeline.validation import (
+    validate_edi834,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -18,28 +22,32 @@ def test_quarantine_round_trips_reason_array_and_database_defaults(postgres_conn
         "Repeated reason",
     ]
 
-    edi_parser.quarantine(source, reasons)
+    database.quarantine(source, reasons)
 
     rows = postgres_connection.execute(
         "SELECT quarantine_id, quarantined_at, source_file, quarantine_reason, "
-        "resolution_status, resolved_at FROM quarantine_table"
+        "resolution_status, resolved_at, CURRENT_TIMESTAMP FROM quarantine_table"
     ).fetchall()
     assert len(rows) == 1
-    identifier, timestamp, stored_source, stored_reasons, status, resolved_at = rows[0]
+    identifier, timestamp, stored_source, stored_reasons, status, resolved_at, now = (
+        rows[0]
+    )
     assert isinstance(identifier, UUID)
-    assert timestamp.tzinfo is not None
+    assert timestamp == now
     assert stored_source == source
     assert stored_reasons == reasons
     assert status == "unresolved"
     assert resolved_at is None
 
 
-def test_invalid_edi_flows_from_pyx12_into_real_quarantine_table(
-    postgres_connection, scenario_file
-):
+def test_only_rejected_files_are_quarantined(postgres_connection):
     path = scenario_file("formatting_errors")
 
-    assert edi_parser.ingest_edi_files(str(path)) is None
+    assert edi_parser.ingest_edi_files(str(path), validate_edi834) is None
+
+    valid_path = scenario_file("employee_termination")
+    result = edi_parser.ingest_edi_files(str(valid_path), validate_edi834)
+    assert result["source_file"] == valid_path.name
 
     rows = postgres_connection.execute(
         "SELECT source_file, quarantine_reason FROM quarantine_table"
@@ -49,16 +57,3 @@ def test_invalid_edi_flows_from_pyx12_into_real_quarantine_table(
     assert source == str(path)
     assert any("invalid date" in reason for reason in reasons)
     assert any("Maintenance Type Code" in reason for reason in reasons)
-
-
-def test_valid_edi_is_parsed_without_a_database_quarantine_row(
-    postgres_connection, scenario_file
-):
-    path = scenario_file("employee_termination")
-
-    result = edi_parser.ingest_edi_files(str(path))
-
-    assert result["source_file"] == path.name
-    assert postgres_connection.execute(
-        "SELECT count(*) FROM quarantine_table"
-    ).fetchone() == (0,)

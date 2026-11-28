@@ -1,10 +1,10 @@
-import os
+from pathlib import Path
 
 
 def main():
-    os.makedirs(r"local_data_lake\incoming\edi_834", exist_ok=True)
-    os.makedirs(r"local_data_lake\incoming\edi_835", exist_ok=True)
-    os.makedirs(r"local_data_lake\incoming\edi_837", exist_ok=True)
+    incoming = Path("local_data_lake") / "incoming"
+    for folder in ("edi_834", "edi_837"):
+        (incoming / folder).mkdir(parents=True, exist_ok=True)
 
 
 if __name__ == "__main__":
