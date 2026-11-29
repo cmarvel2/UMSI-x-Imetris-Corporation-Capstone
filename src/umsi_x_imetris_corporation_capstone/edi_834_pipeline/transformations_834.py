@@ -13,7 +13,6 @@ def transaction_data(edi_dictionary: dict) -> pl.DataFrame:
                     for date in header.get("DTP", [])
                 }
                 rows.append({
-                    "transaction_index": len(rows),
                     "source_file": edi_dictionary["source_file"],
                     "isa_control": interchange["ISA"][0]["ISA13"],
                     "gs_control": group["GS"][0]["GS06"],
@@ -23,7 +22,6 @@ def transaction_data(edi_dictionary: dict) -> pl.DataFrame:
                 })
 
     df = pl.from_dicts(rows, schema={
-        "transaction_index": pl.Int64,
         "source_file": pl.String,
         "isa_control": pl.String,
         "gs_control": pl.String,
@@ -49,13 +47,13 @@ def member_data(edi_dictionary: dict) -> pl.DataFrame:
     )
     rows = []
 
-    for transaction_index, transaction in enumerate(transactions):
+    for transaction in transactions:
         members = (
             member
             for detail in transaction.get("DETAIL", [])
             for member in detail.get("2000", [])
         )
-        for member_index, member in enumerate(members):
+        for member in members:
             ins = member["INS"][0]
             name = member["2100A"][0]["NM1"][0]
             subscriber_id = next(
@@ -63,10 +61,8 @@ def member_data(edi_dictionary: dict) -> pl.DataFrame:
                 None,
             )
             rows.append({
-                "transaction_index": transaction_index,
-                "member_index": member_index,
                 "subscriber_id": subscriber_id,
-                "member_id": name.get("NM109"),
+                "edi_member_id": name.get("NM109"),
                 "first_name": name.get("NM104"),
                 "last_name": name.get("NM103"),
                 "is_subscriber": ins["INS01"] == "Y",
@@ -75,10 +71,8 @@ def member_data(edi_dictionary: dict) -> pl.DataFrame:
             })
 
     return pl.from_dicts(rows, schema={
-        "transaction_index": pl.Int64,
-        "member_index": pl.Int64,
         "subscriber_id": pl.String,
-        "member_id": pl.String,
+        "edi_member_id": pl.String,
         "first_name": pl.String,
         "last_name": pl.String,
         "is_subscriber": pl.Boolean,
@@ -96,13 +90,13 @@ def coverage_data(edi_dictionary: dict) -> pl.DataFrame:
     )
     rows = []
 
-    for transaction_index, transaction in enumerate(transactions):
+    for transaction in transactions:
         members = (
             member
             for detail in transaction.get("DETAIL", [])
             for member in detail.get("2000", [])
         )
-        for member_index, member in enumerate(members):
+        for member in members:
             for coverage in member.get("2300", []):
                 hd = coverage["HD"][0]
                 dates = {
@@ -110,8 +104,6 @@ def coverage_data(edi_dictionary: dict) -> pl.DataFrame:
                     for date in coverage.get("DTP", [])
                 }
                 rows.append({
-                    "transaction_index": transaction_index,
-                    "member_index": member_index,
                     "maintenance_type": hd["HD01"],
                     "coverage_type": hd["HD03"],
                     "plan_description": hd.get("HD04"),
@@ -121,8 +113,6 @@ def coverage_data(edi_dictionary: dict) -> pl.DataFrame:
                 })
 
     df = pl.from_dicts(rows, schema={
-        "transaction_index": pl.Int64,
-        "member_index": pl.Int64,
         "maintenance_type": pl.String,
         "coverage_type": pl.String,
         "plan_description": pl.String,

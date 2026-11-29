@@ -39,14 +39,12 @@ def test_member_update_without_coverage_has_nullable_fields_and_typed_empty_plan
     effective = transaction_data(member_update)["file_effective_date"]
     assert effective.dtype == pl.Date
     assert effective.to_list() == [None]
-    assert member_data(member_update).select("subscriber_id", "member_id").rows() == [
-        ("000123", None)
-    ]
+    assert member_data(member_update).select(
+        "subscriber_id", "edi_member_id"
+    ).rows() == [("000123", None)]
     plans = coverage_data(member_update)
     assert plans.is_empty()
     assert dict(plans.schema) == {
-        "transaction_index": pl.Int64,
-        "member_index": pl.Int64,
         "maintenance_type": pl.String,
         "coverage_type": pl.String,
         "plan_description": pl.String,
@@ -56,7 +54,7 @@ def test_member_update_without_coverage_has_nullable_fields_and_typed_empty_plan
     }
 
 
-def test_coverage_dates_follow_qualifiers_and_keep_the_original_member_index(
+def test_coverage_dates_follow_qualifiers_and_identical_plan_rows_are_preserved(
     member_update,
 ):
     plan = {
@@ -68,19 +66,24 @@ def test_coverage_dates_follow_qualifiers_and_keep_the_original_member_index(
     }
     group = member_update["data"]["ISA_LOOP"][0]["GS_LOOP"][0]
     members = group["ST_LOOP"][0]["DETAIL"][0]["2000"]
-    members.append(
-        {
-            **members[0],
-            "2100A": [{"NM1": [{"NM103": "DOE", "NM104": "LEE"}]}],
-            "2300": [plan],
-        }
-    )
+    for first_name in ("LEE", "SAM"):
+        members.append(
+            {
+                **members[0],
+                "2100A": [{"NM1": [{"NM103": "DOE", "NM104": first_name}]}],
+                "2300": [plan],
+            }
+        )
 
-    assert coverage_data(member_update).select(
-        "member_index",
-        "maintenance_type",
-        "plan_description",
-        "coverage_tier",
-        "coverage_start_date",
-        "coverage_end_date",
-    ).rows() == [(1, "024", None, None, date(2026, 1, 1), date(2026, 6, 30))]
+    assert (
+        coverage_data(member_update)
+        .select(
+            "maintenance_type",
+            "plan_description",
+            "coverage_tier",
+            "coverage_start_date",
+            "coverage_end_date",
+        )
+        .rows()
+        == [("024", None, None, date(2026, 1, 1), date(2026, 6, 30))] * 2
+    )
