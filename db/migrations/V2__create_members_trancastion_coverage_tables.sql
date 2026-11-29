@@ -8,7 +8,7 @@ CREATE TABLE IF NOT EXISTS transaction_data(
     batch_reference TEXT,
     file_effective_date DATE
 
-)
+);
 
 CREATE TABLE IF NOT EXISTS member_data (
     transaction_id BIGINT NOT NULL REFERENCES transaction_data (transaction_id),
@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS member_data (
     maintenance_type TEXT
 
 
-)
+);
 
 CREATE TABLE IF NOT EXISTS coverage_data (
     member_id BIGINT NOT NULL REFERENCES member_data (member_id),
@@ -33,4 +33,4 @@ CREATE TABLE IF NOT EXISTS coverage_data (
     coverage_tier TEXT,
     coverage_start_date DATE,
     coverage_end_date DATE
-)
+);
