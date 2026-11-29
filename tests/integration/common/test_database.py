@@ -43,10 +43,11 @@ def test_quarantine_round_trips_reason_array_and_database_defaults(postgres_conn
 def test_only_rejected_files_are_quarantined(postgres_connection):
     path = scenario_file("formatting_errors")
 
-    assert edi_parser.ingest_edi_files(str(path), validate_edi834) is None
+    assert edi_parser.ingest_edi_files(str(path), validate_edi834) == (None, None)
 
     valid_path = scenario_file("employee_termination")
-    result = edi_parser.ingest_edi_files(str(valid_path), validate_edi834)
+    filepath, result = edi_parser.ingest_edi_files(str(valid_path), validate_edi834)
+    assert filepath == str(valid_path)
     assert result["source_file"] == valid_path.name
 
     rows = postgres_connection.execute(

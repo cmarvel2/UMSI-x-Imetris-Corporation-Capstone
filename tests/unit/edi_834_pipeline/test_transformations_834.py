@@ -3,6 +3,7 @@ from datetime import date
 import polars as pl
 import pytest
 
+from umsi_x_imetris_corporation_capstone.edi_834_pipeline import transformations_834
 from umsi_x_imetris_corporation_capstone.edi_834_pipeline.transformations_834 import (
     coverage_data,
     member_data,
@@ -87,3 +88,47 @@ def test_coverage_dates_follow_qualifiers_and_identical_plan_rows_are_preserved(
         .rows()
         == [("024", None, None, date(2026, 1, 1), date(2026, 6, 30))] * 2
     )
+
+
+@pytest.mark.parametrize(
+    ("failed_stage", "expected_stages"),
+    [
+        ("member", ["member"]),
+        ("transaction", ["member", "transaction"]),
+        ("coverage", ["member", "transaction", "coverage"]),
+    ],
+    ids=["member", "transaction", "coverage"],
+)
+def test_transform_quarantines_once_and_stops_at_failed_stage(
+    monkeypatch, failed_stage, expected_stages
+):
+    filepath = "incoming/update.edi"
+    document = {"source_file": "update.edi", "data": {}}
+    called = []
+    quarantined = []
+
+    def transform(stage):
+        def run(data):
+            called.append((stage, data))
+            if stage == failed_stage:
+                raise ValueError("invalid enrollment value")
+            return pl.DataFrame()
+
+        return run
+
+    for stage in ("member", "transaction", "coverage"):
+        monkeypatch.setattr(transformations_834, f"{stage}_data", transform(stage))
+    monkeypatch.setattr(
+        transformations_834,
+        "quarantine",
+        lambda path, reasons: quarantined.append((path, reasons)),
+    )
+
+    assert transformations_834.transform_edi834_files(filepath, document) is None
+    assert called == [(stage, document) for stage in expected_stages]
+    assert quarantined == [
+        (
+            filepath,
+            [f"834 {failed_stage} transformation failed: invalid enrollment value"],
+        )
+    ]

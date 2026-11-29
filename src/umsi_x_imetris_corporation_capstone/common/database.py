@@ -12,6 +12,7 @@ def database_connection():
         password=os.environ["POSTGRES_PASSWORD"],
     )
 
+
 def quarantine(source_file: str, reason):
     with database_connection() as conn, conn.cursor() as cur:
         cur.execute(

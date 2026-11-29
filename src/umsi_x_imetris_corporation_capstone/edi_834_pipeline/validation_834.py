@@ -51,6 +51,7 @@ def edi834_totals(segments: list[list[str]]) -> list[str]:
 
     return errors
 
+
 def edi834_gap_errors(text: str) -> list[str]:
     if len(text) < 106 or not text.startswith("ISA"):
         return ["File must begin with a complete ISA segment."]
@@ -161,7 +162,9 @@ def edi834_gap_errors(text: str) -> list[str]:
             if tag == "GE":
                 count = fields[1] if len(fields) > 1 else ""
                 if not count.isascii() or not count.isdecimal():
-                    return [f"Segment {number}: GE01 must contain a numeric transaction count."]
+                    return [
+                        f"Segment {number}: GE01 must contain a numeric transaction count."
+                    ]
 
             if tag == "IEA" and groups == 0:
                 return [f"Segment {number}: interchange has no functional groups."]
@@ -209,6 +212,7 @@ def edi834_gap_errors(text: str) -> list[str]:
         return [f"Missing trailer for {stack[-1]}."]
 
     return errors + edi834_totals(segments)
+
 
 def validate_edi834(filepath: str) -> tuple[bool, list[str] | None]:
     try:

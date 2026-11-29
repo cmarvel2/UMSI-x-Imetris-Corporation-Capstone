@@ -23,6 +23,7 @@ def error_messages(value):
         for child in value:
             yield from error_messages(child)
 
+
 def validate_x12(text: str) -> tuple[bool, list[str] | None]:
     report = StringIO()
 
@@ -43,9 +44,7 @@ def validate_x12(text: str) -> tuple[bool, list[str] | None]:
 
     reasons = list(error_messages(json.loads(report.getvalue())))
 
-    return False, reasons or [
-        "Pyx12 validation failed without diagnostic details."
-    ]
+    return False, reasons or ["Pyx12 validation failed without diagnostic details."]
 
 
 def parse_edi(file_path: str) -> dict:
@@ -99,11 +98,11 @@ def parse_edi(file_path: str) -> dict:
     }
 
 
-def ingest_edi_files(filepath: str, validator) -> dict | None:
+def ingest_edi_files(filepath: str, validator) -> tuple[str | dict] | None:
     valid, reasons = validator(filepath)
 
     if not valid:
         quarantine(filepath, reasons)
-        return None
+        return None, None
 
-    return parse_edi(filepath)
+    return filepath, parse_edi(filepath)

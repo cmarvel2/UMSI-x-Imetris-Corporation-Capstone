@@ -49,7 +49,10 @@ def test_incorrect_member_totals_identify_transaction_and_quantity(
 
 
 def test_header_totals_are_optional():
-    assert validation_834.edi834_totals([["ST", "834", "0001"], ["INS", "Y"], ["SE"]]) == []
+    assert (
+        validation_834.edi834_totals([["ST", "834", "0001"], ["INS", "Y"], ["SE"]])
+        == []
+    )
 
 
 def test_totals_reset_between_transactions_and_identify_the_failing_transaction():

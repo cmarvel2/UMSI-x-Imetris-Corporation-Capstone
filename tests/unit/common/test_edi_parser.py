@@ -107,7 +107,10 @@ def test_valid_file_uses_supplied_validator_then_parses(monkeypatch):
         edi_parser, "quarantine", lambda *args: pytest.fail("Valid file quarantined")
     )
 
-    assert edi_parser.ingest_edi_files("source.edi", validator) == parsed
+    assert edi_parser.ingest_edi_files("source.edi", validator) == (
+        "source.edi",
+        parsed,
+    )
     assert calls == [("validate", "source.edi"), ("parse", "source.edi")]
 
 
@@ -123,8 +126,9 @@ def test_invalid_file_is_quarantined_without_parsing(monkeypatch):
         lambda path, errors: quarantined.append((path, errors)),
     )
 
-    assert (
-        edi_parser.ingest_edi_files("source.edi", lambda path: (False, reasons)) is None
+    assert edi_parser.ingest_edi_files("source.edi", lambda path: (False, reasons)) == (
+        None,
+        None,
     )
     assert quarantined == [("source.edi", reasons)]
 
