@@ -1,7 +1,7 @@
 import pytest
 
 from tests.scenarios import scenario_file
-from umsi_x_imetris_corporation_capstone.edi_834_pipeline import validation
+from umsi_x_imetris_corporation_capstone.edi_834_pipeline import validation_834
 
 pytestmark = pytest.mark.integration
 
@@ -10,12 +10,12 @@ pytestmark = pytest.mark.integration
 def test_structurally_valid_qc_and_ml_inputs_pass_834_validation(scenario):
     path = scenario_file(scenario)
 
-    assert validation.validate_edi834(str(path)) == (True, None)
+    assert validation_834.validate_edi834(str(path)) == (True, None)
 
 
 def test_missing_file_remains_an_operational_failure(tmp_path):
     with pytest.raises(FileNotFoundError):
-        validation.validate_edi834(str(tmp_path / "missing.edi"))
+        validation_834.validate_edi834(str(tmp_path / "missing.edi"))
 
 
 @pytest.mark.parametrize(
@@ -26,7 +26,7 @@ def test_unreadable_edi_has_a_quarantine_reason(content, reason, tmp_path):
     path = tmp_path / "invalid.edi"
     path.write_bytes(content)
 
-    valid, reasons = validation.validate_edi834(str(path))
+    valid, reasons = validation_834.validate_edi834(str(path))
 
     assert valid is False
     assert any(reason in error for error in reasons)
@@ -133,7 +133,7 @@ def test_invalid_or_unsupported_834_returns_reasons(
     path = tmp_path / "invalid.edi"
     path.write_text(edi834_text.replace(old, new, 1), encoding="ascii")
 
-    valid, reasons = validation.validate_edi834(str(path))
+    valid, reasons = validation_834.validate_edi834(str(path))
 
     assert valid is False
     fragments = (

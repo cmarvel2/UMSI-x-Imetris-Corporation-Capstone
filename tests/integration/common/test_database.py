@@ -6,7 +6,7 @@ import pytest
 
 from tests.scenarios import scenario_file
 from umsi_x_imetris_corporation_capstone.common import database, edi_parser
-from umsi_x_imetris_corporation_capstone.edi_834_pipeline.validation import (
+from umsi_x_imetris_corporation_capstone.edi_834_pipeline.validation_834 import (
     validate_edi834,
 )
 
