@@ -1,6 +1,5 @@
 from datetime import date
 
-import polars as pl
 import pytest
 
 from umsi_x_imetris_corporation_capstone.edi_834_pipeline import transformations_834
@@ -17,7 +16,10 @@ pytestmark = pytest.mark.unit
 def member_update():
     member = {
         "INS": [{"INS01": "N", "INS02": "01", "INS03": "001"}],
-        "REF": [{"REF01": "0F", "REF02": "000123"}],
+        "REF": [
+            {"REF01": "1L", "REF02": "GROUP1"},
+            {"REF01": "0F", "REF02": "000123"},
+        ],
         "2100A": [{"NM1": [{"NM103": "DOE", "NM104": "PAT"}]}],
     }
     transaction = {
@@ -34,25 +36,41 @@ def member_update():
     }
 
 
-def test_member_update_without_coverage_has_nullable_fields_and_typed_empty_plans(
-    member_update,
-):
-    effective = transaction_data(member_update)["file_effective_date"]
-    assert effective.dtype == pl.Date
-    assert effective.to_list() == [None]
-    assert member_data(member_update).select(
-        "subscriber_id", "edi_member_id"
-    ).rows() == [("000123", None)]
-    plans = coverage_data(member_update)
-    assert plans.is_empty()
-    assert dict(plans.schema) == {
-        "maintenance_type": pl.String,
-        "coverage_type": pl.String,
-        "plan_description": pl.String,
-        "coverage_tier": pl.String,
-        "coverage_start_date": pl.Date,
-        "coverage_end_date": pl.Date,
-    }
+def test_member_update_without_coverage_preserves_optional_fields(member_update):
+    (transaction,) = transaction_data(member_update)
+    (member,) = member_data(member_update)
+    assert transaction["file_effective_date"] is None
+    assert member["subscriber_id"] == "000123"
+    assert member["edi_member_id"] is None
+    assert coverage_data(member_update) == []
+
+
+def test_later_groups_and_transactions_keep_their_rows(member_update):
+    groups = member_update["data"]["ISA_LOOP"][0]["GS_LOOP"]
+    (first,) = groups[0]["ST_LOOP"]
+    groups[0]["ST_LOOP"].append({**first, "ST": [{"ST02": "0002"}]})
+    groups.append(
+        {"GS": [{"GS06": "2"}], "ST_LOOP": [{**first, "ST": [{"ST02": "0003"}]}]}
+    )
+    first["DETAIL"][0]["2000"][0]["2300"] = [
+        {
+            "HD": [{"HD01": "024", "HD03": "HLT"}],
+            "DTP": [{"DTP01": "349", "DTP03": "20261031"}],
+        }
+    ]
+
+    members, transactions, plans = transformations_834.transform_edi834_files(
+        "update.edi", member_update
+    )
+    assert sorted((row["gs_control"], row["st_control"]) for row in transactions) == [
+        ("1", "0001"),
+        ("1", "0002"),
+        ("2", "0003"),
+    ]
+    assert len(members) == 3
+    assert [
+        (row["coverage_start_date"], row["coverage_end_date"]) for row in plans
+    ] == [(None, date(2026, 10, 31))] * 3
 
 
 def test_coverage_dates_follow_qualifiers_and_identical_plan_rows_are_preserved(
@@ -76,59 +94,59 @@ def test_coverage_dates_follow_qualifiers_and_identical_plan_rows_are_preserved(
             }
         )
 
-    assert (
-        coverage_data(member_update)
-        .select(
-            "maintenance_type",
-            "plan_description",
-            "coverage_tier",
-            "coverage_start_date",
-            "coverage_end_date",
-        )
-        .rows()
-        == [("024", None, None, date(2026, 1, 1), date(2026, 6, 30))] * 2
-    )
+    expected = {
+        "maintenance_type": "024",
+        "coverage_type": "HLT",
+        "plan_description": None,
+        "coverage_tier": None,
+        "coverage_start_date": date(2026, 1, 1),
+        "coverage_end_date": date(2026, 6, 30),
+    }
+    assert coverage_data(member_update) == [expected, expected]
 
 
 @pytest.mark.parametrize(
-    ("failed_stage", "expected_stages"),
+    ("failed_stage", "reason_detail"),
     [
-        ("member", ["member"]),
-        ("transaction", ["member", "transaction"]),
-        ("coverage", ["member", "transaction", "coverage"]),
+        ("member", "INS"),
+        ("transaction", "BGN"),
+        ("coverage", "day"),
     ],
     ids=["member", "transaction", "coverage"],
 )
 def test_transform_quarantines_once_and_stops_at_failed_stage(
-    monkeypatch, failed_stage, expected_stages
+    monkeypatch, member_update, failed_stage, reason_detail
 ):
     filepath = "incoming/update.edi"
-    document = {"source_file": "update.edi", "data": {}}
-    called = []
     quarantined = []
+    transaction = member_update["data"]["ISA_LOOP"][0]["GS_LOOP"][0]["ST_LOOP"][0]
+    member = transaction["DETAIL"][0]["2000"][0]
 
-    def transform(stage):
-        def run(data):
-            called.append((stage, data))
-            if stage == failed_stage:
-                raise ValueError("invalid enrollment value")
-            return pl.DataFrame()
+    def unexpected_stage(_):
+        pytest.fail("Continued after transformation failure")
 
-        return run
-
-    for stage in ("member", "transaction", "coverage"):
-        monkeypatch.setattr(transformations_834, f"{stage}_data", transform(stage))
+    if failed_stage == "member":
+        del member["INS"]
+        monkeypatch.setattr(transformations_834, "transaction_data", unexpected_stage)
+    elif failed_stage == "transaction":
+        del transaction["HEADER"][0]["BGN"]
+    else:
+        member["2300"] = [
+            {
+                "HD": [{"HD01": "024", "HD03": "HLT"}],
+                "DTP": [{"DTP01": "349", "DTP03": "20260230"}],
+            }
+        ]
+    if failed_stage != "coverage":
+        monkeypatch.setattr(transformations_834, "coverage_data", unexpected_stage)
     monkeypatch.setattr(
         transformations_834,
         "quarantine",
         lambda path, reasons: quarantined.append((path, reasons)),
     )
 
-    assert transformations_834.transform_edi834_files(filepath, document) is None
-    assert called == [(stage, document) for stage in expected_stages]
-    assert quarantined == [
-        (
-            filepath,
-            [f"834 {failed_stage} transformation failed: invalid enrollment value"],
-        )
-    ]
+    assert transformations_834.transform_edi834_files(filepath, member_update) is None
+    [(source, [reason])] = quarantined
+    assert source == filepath
+    assert reason.startswith(f"834 {failed_stage} transformation failed:")
+    assert reason_detail in reason

@@ -1,4 +1,6 @@
+from collections import Counter
 from datetime import date
+from operator import itemgetter
 
 import pytest
 
@@ -14,6 +16,13 @@ from umsi_x_imetris_corporation_capstone.edi_834_pipeline.validation_834 import 
 )
 
 pytestmark = pytest.mark.integration
+
+
+def assert_rows(rows, columns, expected):
+    assert isinstance(rows, list)
+    keys = set(columns)
+    assert all(isinstance(row, dict) and row.keys() == keys for row in rows)
+    assert Counter(map(itemgetter(*columns), rows)) == Counter(expected)
 
 
 def test_enrollment_outputs_preserve_transaction_member_and_plan_values(
@@ -32,46 +41,56 @@ def test_enrollment_outputs_preserve_transaction_member_and_plan_values(
     )
     filepath, document = ingest_edi_files(str(path), validate_edi834)
     members, transactions, coverages = transform_edi834_files(filepath, document)
-    for frame in (transactions, members, coverages):
-        assert {"transaction_index", "member_index"}.isdisjoint(frame.columns)
-
-    assert transactions.select(
-        "source_file",
-        "isa_control",
-        "gs_control",
-        "st_control",
-        "batch_reference",
-        "file_effective_date",
-    ).sort("isa_control", "gs_control", "st_control").rows() == [
-        ("batch.edi", "000000007", "7", "0007", "FILE007", date(2026, 10, 16)),
-        ("batch.edi", "000000008", "8", "0008", "FILE008", date(2026, 10, 16)),
-    ]
-    assert members.select(
-        "subscriber_id",
-        "edi_member_id",
-        "first_name",
-        "last_name",
-        "is_subscriber",
-        "relationship_code",
-        "maintenance_type",
-    ).sort("edi_member_id").rows() == [
-        ("444555666", "444555666", "DAVID", "CHEN", True, "18", "001"),
-        ("444555666", "444555667", "EMMA", "CHEN", False, "19", "021"),
-        ("777888999", "777888999", "MIN", "KIM", True, "18", "021"),
-    ]
-    assert coverages.select(
-        "coverage_type",
-        "plan_description",
-        "coverage_tier",
-        "maintenance_type",
-        "coverage_start_date",
-        "coverage_end_date",
-    ).sort("coverage_type", "coverage_start_date").rows() == [
-        ("DEN", "PREVENTATIVE DENTAL", "EMP", "021", date(2026, 12, 1), None),
-        ("HLT", "FAMILY PPO", "FAM", "001", date(2024, 1, 1), None),
-        ("HLT", "FAMILY PPO", "FAM", "021", date(2026, 10, 10), None),
-        ("HLT", "GOLD HMO", "EMP", "021", date(2026, 11, 1), None),
-    ]
+    assert_rows(
+        transactions,
+        (
+            "source_file",
+            "isa_control",
+            "gs_control",
+            "st_control",
+            "batch_reference",
+            "file_effective_date",
+        ),
+        [
+            ("batch.edi", "000000007", "7", "0007", "FILE007", date(2026, 10, 16)),
+            ("batch.edi", "000000008", "8", "0008", "FILE008", date(2026, 10, 16)),
+        ],
+    )
+    assert all(isinstance(row["is_subscriber"], bool) for row in members)
+    assert_rows(
+        members,
+        (
+            "subscriber_id",
+            "edi_member_id",
+            "first_name",
+            "last_name",
+            "is_subscriber",
+            "relationship_code",
+            "maintenance_type",
+        ),
+        [
+            ("444555666", "444555666", "DAVID", "CHEN", True, "18", "001"),
+            ("444555666", "444555667", "EMMA", "CHEN", False, "19", "021"),
+            ("777888999", "777888999", "MIN", "KIM", True, "18", "021"),
+        ],
+    )
+    assert_rows(
+        coverages,
+        (
+            "coverage_type",
+            "plan_description",
+            "coverage_tier",
+            "maintenance_type",
+            "coverage_start_date",
+            "coverage_end_date",
+        ),
+        [
+            ("DEN", "PREVENTATIVE DENTAL", "EMP", "021", date(2026, 12, 1), None),
+            ("HLT", "FAMILY PPO", "FAM", "001", date(2024, 1, 1), None),
+            ("HLT", "FAMILY PPO", "FAM", "021", date(2026, 10, 10), None),
+            ("HLT", "GOLD HMO", "EMP", "021", date(2026, 11, 1), None),
+        ],
+    )
 
 
 def test_coverage_transformation_failure_persists_reason_array(postgres_connection):
@@ -82,7 +101,7 @@ def test_coverage_transformation_failure_persists_reason_array(postgres_connecti
     [plan] = member["2300"]
     [end_date] = plan["DTP"]
     # Inject the bad date after validation to exercise the transformation failure path.
-    end_date["DTP03"] = "20260230"
+    end_date["DTP03"] = "invalid-date"
 
     assert transform_edi834_files(filepath, document) is None
 
@@ -92,4 +111,4 @@ def test_coverage_transformation_failure_persists_reason_array(postgres_connecti
     assert source_file == path
     [reason] = reasons
     assert reason.startswith("834 coverage transformation failed:")
-    assert "coverage_end_date" in reason
+    assert "invalid-date" in reason

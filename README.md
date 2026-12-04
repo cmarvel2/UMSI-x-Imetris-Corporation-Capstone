@@ -3,7 +3,7 @@ This Data Engineering, Machine Learning and Analytics project focuses on transfo
 
 ## Current run steps all with windows command prompt:
 
-### Current Architecture Diagram:
+### Current Architecture Diagram Version 2.0:
 *data modeling is tentative, diagram shows high level example*
 
 ![alt text](image.png)

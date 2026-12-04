@@ -61,7 +61,7 @@ class _SegmentTree:
             path = map_node.x12path.loop_list
             starts = {path[-1]} if path and map_node.is_first_seg_in_loop() else set()
             self.add(segment, path, starts)
-        except Exception as exc: 
+        except Exception as exc:  # noqa
             self.callback_error = exc
 
 
@@ -132,7 +132,7 @@ def parse_edi(file_path: str) -> dict:
 def ingest_edi_files(
     filepath: str, validator: Callable[[str], ValidationResult]
 ) -> tuple[str, dict] | tuple[None, None]:
-    
+
     path = Path(filepath)
     try:
         text = path.read_text(encoding="utf-8", newline="")
