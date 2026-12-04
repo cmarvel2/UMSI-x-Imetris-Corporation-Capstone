@@ -23,8 +23,7 @@ pytestmark = pytest.mark.integration
 def test_business_scenarios_preserve_members_and_segments(scenario):
     path = scenario_file(scenario)
     source = path.read_text(encoding="ascii").splitlines()
-    assert validate_edi834(str(path)) == (True, None)
-    result = edi_parser.parse_edi(str(path))
+    _, result = edi_parser.ingest_edi_files(str(path), validate_edi834)
 
     parsed_members = members(result)
     assert len(parsed_members) == SCENARIOS[scenario]["members"]
@@ -153,8 +152,8 @@ def test_members_without_coverage_still_count_toward_totals(
         "\n".join(lines).replace("SE*35*", f"SE*{count}*"), encoding="ascii"
     )
 
-    assert validate_edi834(str(path)) == (True, None)
-    family = members(edi_parser.parse_edi(str(path)))
+    _, document = edi_parser.ingest_edi_files(str(path), validate_edi834)
+    family = members(document)
     assert len(family) == 3
     assert all("2300" not in member for member in family)
     name = family[0]["2100A"][0]
@@ -171,8 +170,8 @@ def test_premium_and_other_insurance_belong_to_the_correct_plan(edi834_text, tmp
     path = tmp_path / "plan-details.edi"
     path.write_text(text.replace("SE*35*", "SE*37*"), encoding="ascii")
 
-    assert validate_edi834(str(path)) == (True, None)
-    health, dental = members(edi_parser.parse_edi(str(path)))[0]["2300"]
+    _, document = edi_parser.ingest_edi_files(str(path), validate_edi834)
+    health, dental = members(document)[0]["2300"]
     assert health["AMT"][0]["AMT02"] == "250"
     assert health["2320"][0]["COB"][0]["COB02"] == "POLICY123"
     assert "AMT" not in dental and "2320" not in dental
@@ -185,15 +184,33 @@ def test_alternate_delimiters_preserve_empty_and_composite_elements(
     path = tmp_path / "alternate.edi"
     path.write_text(text.translate(str.maketrans("*^:~", "|!>;")), encoding="ascii")
 
-    assert validate_edi834(str(path)) == (True, None)
-    family = members(edi_parser.parse_edi(str(path)))
+    _, document = edi_parser.ingest_edi_files(str(path), validate_edi834)
+    family = members(document)
     assert len(family) == 3
     dmg = family[0]["2100A"][0]["DMG"][0]
     assert dmg["DMG04"] == ""
     assert dmg["DMG05"] == ["", "RET", "2186-5"]
 
 
-def test_each_envelope_owns_its_transactions_and_trailers(tmp_path):
+@pytest.fixture(params=["parse", "validated-ingest"])
+def read_document(request, monkeypatch):
+    if request.param == "parse":
+        return lambda path, validator: edi_parser.parse_edi(str(path))
+
+    def second_reader(*args, **kwargs):
+        pytest.fail("Validated ingestion started a second Pyx12 reader")
+
+    monkeypatch.setattr(edi_parser, "X12ContextReader", second_reader)
+
+    def ingest(path, validator):
+        filepath, document = edi_parser.ingest_edi_files(str(path), validator)
+        assert filepath == str(path)
+        return document
+
+    return ingest
+
+
+def test_each_envelope_owns_its_transactions_and_trailers(tmp_path, read_document):
     first = scenario_file("single_new_hire").read_text(encoding="ascii")
     second = scenario_file("employee_termination").read_text(encoding="ascii")
     group = second[second.index("GS*") : second.index("IEA*")]
@@ -207,8 +224,8 @@ def test_each_envelope_owns_its_transactions_and_trailers(tmp_path):
         encoding="ascii",
     )
 
-    assert validate_edi834(str(path)) == (True, None)
-    interchanges = edi_parser.parse_edi(str(path))["data"]["ISA_LOOP"]
+    document = read_document(path, validate_edi834)
+    interchanges = document["data"]["ISA_LOOP"]
     assert [(i["ISA"][0]["ISA13"], i["IEA"][0]["IEA02"]) for i in interchanges] == [
         ("000000001", "000000001"),
         ("000000003", "000000003"),
@@ -226,10 +243,10 @@ def test_each_envelope_owns_its_transactions_and_trailers(tmp_path):
         assert [t["SE"][0]["SE02"] for t in group["ST_LOOP"]] == transactions
 
 
-def test_professional_claim_keeps_each_service_with_its_charge_and_date():
+def test_professional_claim_keeps_each_service_with_its_charge_and_date(read_document):
     path = Path(__file__).resolve().parents[2] / "fixtures/edi837/two_service_lines.edi"
-    assert edi_parser.validate_x12(path.read_text(encoding="ascii")) == (True, None)
-    document = edi_parser.parse_edi(str(path))
+
+    document = read_document(path, edi_parser.validate_x12)
     transaction = document["data"]["ISA_LOOP"][0]["GS_LOOP"][0]["ST_LOOP"][0]
     subscriber = transaction["DETAIL"][0]["2000A"][0]["2000B"][0]
     (claim,) = subscriber["2300"]
@@ -246,3 +263,53 @@ def test_professional_claim_keeps_each_service_with_its_charge_and_date():
         ("1", ["HC", "99213"], "85", "20260120"),
         ("2", ["HC", "87880"], "40", "20260121"),
     ]
+
+
+def test_validator_rejection_quarantines_even_after_successful_x12_validation(
+    monkeypatch,
+):
+    path = str(scenario_file("single_new_hire"))
+    reasons = ["Sender unavailable", "Batch on hold"]
+    quarantined = []
+
+    def reject(text):
+        data, errors = validate_edi834(text)
+        assert data is not None and errors is None
+        return None, reasons
+
+    monkeypatch.setattr(
+        edi_parser, "quarantine", lambda p, errors: quarantined.append((p, errors))
+    )
+    assert edi_parser.ingest_edi_files(path, reject) == (None, None)
+    assert quarantined == [(path, reasons)]
+
+
+def test_ingestion_cannot_accept_an_invalid_replacement_after_validation(
+    edi834_text, tmp_path, monkeypatch
+):
+    path = tmp_path / "enrollment.edi"
+    path.write_text(edi834_text, encoding="ascii")
+    quarantined = []
+    monkeypatch.setattr(
+        edi_parser,
+        "quarantine",
+        lambda filepath, reasons: quarantined.append((filepath, reasons)),
+    )
+
+    def validate_then_replace(text):
+        result = validate_edi834(text)
+        path.write_text(
+            edi834_text.replace("QTY*TO*3~", "QTY*TO*99~"), encoding="ascii"
+        )
+        return result
+
+    filepath, document = edi_parser.ingest_edi_files(str(path), validate_then_replace)
+    assert filepath == str(path)
+    transaction = document["data"]["ISA_LOOP"][0]["GS_LOOP"][0]["ST_LOOP"][0]
+    assert transaction["HEADER"][0]["QTY"][0]["QTY02"] == "3"
+    assert quarantined == []
+
+    assert edi_parser.ingest_edi_files(str(path), validate_edi834) == (None, None)
+    [(rejected_path, reasons)] = quarantined
+    assert rejected_path == str(path)
+    assert any("QTY TO declares 99; counted 3" in reason for reason in reasons)

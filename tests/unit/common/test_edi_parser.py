@@ -1,4 +1,5 @@
 import json
+from contextlib import suppress
 
 import pytest
 
@@ -7,7 +8,9 @@ from umsi_x_imetris_corporation_capstone.common import edi_parser
 pytestmark = pytest.mark.unit
 
 
-def test_error_messages_preserves_order_and_repeats_without_raw_values():
+def test_validate_x12_preserves_report_order_and_repeats_without_raw_values(
+    monkeypatch,
+):
     report = {
         "errors": [
             {"err_str": ""},
@@ -21,11 +24,20 @@ def test_error_messages_preserves_order_and_repeats_without_raw_values():
         "metadata": [None, 834, "not an error message"],
     }
 
-    assert list(edi_parser.error_messages(report)) == [
-        "Envelope mismatch",
-        "Invalid date",
-        "Invalid date",
-    ]
+    def validate(*, fd_json, **kwargs):
+        json.dump(report, fd_json)
+        return False
+
+    monkeypatch.setattr(edi_parser, "x12n_document", validate)
+
+    assert edi_parser.validate_x12("EDI source text") == (
+        None,
+        [
+            "Envelope mismatch",
+            "Invalid date",
+            "Invalid date",
+        ],
+    )
 
 
 def test_validate_x12_passes_text_to_pyx12(monkeypatch):
@@ -38,23 +50,8 @@ def test_validate_x12_passes_text_to_pyx12(monkeypatch):
 
     monkeypatch.setattr(edi_parser, "x12n_document", validate)
 
-    assert edi_parser.validate_x12(text) == (True, None)
+    assert edi_parser.validate_x12(text) == ({}, None)
     assert sources == [text]
-
-
-def test_validate_x12_returns_all_reported_reasons(monkeypatch):
-    reasons = ["Control number mismatch", "Invalid maintenance code"]
-
-    def validate(**kwargs):
-        json.dump(
-            {"errors": [{"err_str": reason} for reason in reasons]},
-            kwargs["fd_json"],
-        )
-        return False
-
-    monkeypatch.setattr(edi_parser, "x12n_document", validate)
-
-    assert edi_parser.validate_x12("EDI source text") == (False, reasons)
 
 
 def test_validate_x12_propagates_engine_errors(monkeypatch):
@@ -68,6 +65,26 @@ def test_validate_x12_propagates_engine_errors(monkeypatch):
     with pytest.raises(RuntimeError) as captured:
         edi_parser.validate_x12("EDI source text")
 
+    assert captured.value is error
+
+
+def test_validate_x12_propagates_tree_build_errors_even_when_pyx12_accepts(monkeypatch):
+    error = ValueError("unreadable segment map")
+
+    class BrokenMap:
+        @property
+        def x12path(self):
+            raise error
+
+    def validate(*, callback, **kwargs):
+        # Pyx12 logs callback exceptions and continues validation.
+        with suppress(ValueError):
+            callback(None, None, BrokenMap(), True)
+        return True
+
+    monkeypatch.setattr(edi_parser, "x12n_document", validate)
+    with pytest.raises(ValueError) as captured:
+        edi_parser.validate_x12("ISA")
     assert captured.value is error
 
 
@@ -87,72 +104,66 @@ def test_validate_x12_returns_fallback_when_report_has_no_reasons(
 
     monkeypatch.setattr(edi_parser, "x12n_document", validate)
 
-    assert edi_parser.validate_x12("EDI source text") == (False, [reason])
+    assert edi_parser.validate_x12("EDI source text") == (None, [reason])
 
 
-def test_valid_file_uses_supplied_validator_then_parses(monkeypatch):
-    calls = []
-    parsed = {"source_file": "source.edi", "data": {}}
+def test_ingestion_passes_exact_file_text_and_returns_validator_tree(tmp_path):
+    path = tmp_path / "source.edi"
+    path.write_bytes(b"ISA source\r\n")
+    tree = {"ISA_LOOP": [{"ISA": [{"ISA13": "000000001"}]}]}
 
-    def validator(path):
-        calls.append(("validate", path))
-        return True, None
+    def validator(text):
+        assert text == "ISA source\r\n"
+        return tree, None
 
-    def parse(path):
-        calls.append(("parse", path))
-        return parsed
-
-    monkeypatch.setattr(edi_parser, "parse_edi", parse)
-    monkeypatch.setattr(
-        edi_parser, "quarantine", lambda *args: pytest.fail("Valid file quarantined")
-    )
-
-    assert edi_parser.ingest_edi_files("source.edi", validator) == (
-        "source.edi",
-        parsed,
-    )
-    assert calls == [("validate", "source.edi"), ("parse", "source.edi")]
+    filepath, document = edi_parser.ingest_edi_files(str(path), validator)
+    assert filepath == str(path)
+    assert document["source_file"] == path.name
+    assert document["data"] == tree
 
 
-def test_invalid_file_is_quarantined_without_parsing(monkeypatch):
-    reasons = ["Invalid date", "Invalid maintenance code"]
+def test_ingestion_quarantines_invalid_utf8_before_validation(tmp_path, monkeypatch):
+    path = tmp_path / "invalid.edi"
+    path.write_bytes(b"ISA*\xff")
     quarantined = []
-    monkeypatch.setattr(
-        edi_parser, "parse_edi", lambda path: pytest.fail("Invalid file was parsed")
-    )
     monkeypatch.setattr(
         edi_parser,
         "quarantine",
-        lambda path, errors: quarantined.append((path, errors)),
+        lambda filepath, reasons: quarantined.append((filepath, reasons)),
     )
 
-    assert edi_parser.ingest_edi_files("source.edi", lambda path: (False, reasons)) == (
-        None,
-        None,
-    )
-    assert quarantined == [("source.edi", reasons)]
+    def validator(_):
+        pytest.fail("Invalid UTF-8 reached the validator")
+
+    assert edi_parser.ingest_edi_files(str(path), validator) == (None, None)
+    assert quarantined == [(str(path), ["EDI input must use valid UTF-8 encoding."])]
 
 
-@pytest.mark.parametrize("failing_stage", ["validator", "parse_edi", "quarantine"])
-def test_ingestion_propagates_stage_errors(monkeypatch, failing_stage):
-    error = RuntimeError(f"{failing_stage} unavailable")
-
-    def validator(path):
-        return (
-            (False, ["Invalid date"]) if failing_stage == "quarantine" else (True, None)
+def test_ingestion_propagates_missing_file(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        edi_parser.ingest_edi_files(
+            str(tmp_path / "missing.edi"), edi_parser.validate_x12
         )
+
+
+@pytest.mark.parametrize("failing_stage", ["validator", "quarantine"])
+def test_ingestion_propagates_stage_errors(tmp_path, monkeypatch, failing_stage):
+    error = RuntimeError(f"{failing_stage} unavailable")
+    path = tmp_path / "source.edi"
+    path.write_text("EDI source text", encoding="ascii")
+
+    def validator(_):
+        return None, ["Invalid date"]
 
     def fail(*args):
         raise error
 
-    monkeypatch.setattr(edi_parser, "parse_edi", lambda path: {"data": {}})
-    monkeypatch.setattr(edi_parser, "quarantine", lambda *args: None)
     if failing_stage == "validator":
         validator = fail
     else:
         monkeypatch.setattr(edi_parser, failing_stage, fail)
 
     with pytest.raises(RuntimeError) as captured:
-        edi_parser.ingest_edi_files("source.edi", validator)
+        edi_parser.ingest_edi_files(str(path), validator)
 
     assert captured.value is error

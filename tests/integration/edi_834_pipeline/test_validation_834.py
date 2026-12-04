@@ -1,7 +1,9 @@
 import pytest
 
 from tests.scenarios import scenario_file
-from umsi_x_imetris_corporation_capstone.edi_834_pipeline import validation_834
+from umsi_x_imetris_corporation_capstone.edi_834_pipeline.validation_834 import (
+    validate_edi834,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -10,25 +12,19 @@ pytestmark = pytest.mark.integration
 def test_structurally_valid_qc_and_ml_inputs_pass_834_validation(scenario):
     path = scenario_file(scenario)
 
-    assert validation_834.validate_edi834(str(path)) == (True, None)
-
-
-def test_missing_file_remains_an_operational_failure(tmp_path):
-    with pytest.raises(FileNotFoundError):
-        validation_834.validate_edi834(str(tmp_path / "missing.edi"))
+    data, reasons = validate_edi834(path.read_text(encoding="ascii", newline=""))
+    assert data["ISA_LOOP"][0]["GS_LOOP"][0]["ST_LOOP"][0]["ST"][0]["ST01"] == "834"
+    assert reasons is None
 
 
 @pytest.mark.parametrize(
     "content, reason",
-    [(b"not an EDI file", "complete ISA"), (b"ISA*\xff", "ASCII encoding")],
+    [("not an EDI file", "complete ISA"), ("ISA*é", "ASCII encoding")],
 )
-def test_unreadable_edi_has_a_quarantine_reason(content, reason, tmp_path):
-    path = tmp_path / "invalid.edi"
-    path.write_bytes(content)
+def test_invalid_edi_text_has_a_quarantine_reason(content, reason):
+    data, reasons = validate_edi834(content)
 
-    valid, reasons = validation_834.validate_edi834(str(path))
-
-    assert valid is False
+    assert data is None
     assert any(reason in error for error in reasons)
 
 
@@ -127,15 +123,13 @@ def test_unreadable_edi_has_a_quarantine_reason(content, reason, tmp_path):
     ],
 )
 def test_invalid_or_unsupported_834_returns_reasons(
-    old, new, expected_reason, edi834_text, tmp_path
+    old, new, expected_reason, edi834_text
 ):
     assert old in edi834_text
-    path = tmp_path / "invalid.edi"
-    path.write_text(edi834_text.replace(old, new, 1), encoding="ascii")
 
-    valid, reasons = validation_834.validate_edi834(str(path))
+    data, reasons = validate_edi834(edi834_text.replace(old, new, 1))
 
-    assert valid is False
+    assert data is None
     fragments = (
         (expected_reason,) if isinstance(expected_reason, str) else expected_reason
     )

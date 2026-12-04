@@ -1,4 +1,5 @@
 import json
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
@@ -10,22 +11,85 @@ from pyx12.x12n_document import x12n_document
 
 from umsi_x_imetris_corporation_capstone.common.database import quarantine
 
+ValidationResult = tuple[dict, None] | tuple[None, list[str]]
 
-def error_messages(value):
+
+class _SegmentTree:
+    def __init__(self):
+        self.root = {}
+        self.active = []
+        self.callback_error: Exception | None = None
+
+    def add(self, segment, path, starts):
+        seg_id = segment.get_seg_id()
+        if seg_id in {"ISA", "GS", "ST"}:
+            starts = starts | {f"{seg_id}_LOOP"}
+
+        active = self.active
+        common = 0
+        while (
+            common < min(len(active), len(path))
+            and active[common][0] == path[common]
+            and path[common] not in starts
+        ):
+            common += 1
+
+        del active[common:]
+        parent = active[-1][1] if active else self.root
+
+        for loop_id in path[common:]:
+            instance = {}
+            parent.setdefault(loop_id, []).append(instance)
+            active.append((loop_id, instance))
+            parent = instance
+
+        parent.setdefault(seg_id, []).append(
+            {
+                f"{seg_id}{index:02d}": (
+                    [part.get_value() for part in element.elements]
+                    if element.is_composite()
+                    else element.get_value()
+                )
+                for index, element in enumerate(segment.elements, 1)
+            }
+        )
+
+    def add_validated(self, segment, _reader, map_node, valid):
+        if not valid or self.callback_error is not None:
+            return
+        try:
+            path = map_node.x12path.loop_list
+            starts = {path[-1]} if path and map_node.is_first_seg_in_loop() else set()
+            self.add(segment, path, starts)
+        except Exception as exc: 
+            self.callback_error = exc
+
+
+def _document(path: Path, data: dict) -> dict:
+    return {
+        "source_file": path.name,
+        "ingested_at": datetime.now(UTC).isoformat(),
+        "data": data,
+    }
+
+
+def _error_messages(value: object) -> Iterator[str]:
     if isinstance(value, dict):
-        if value.get("err_str"):
-            yield value["err_str"]
+        message = value.get("err_str")
+        if isinstance(message, str) and message:
+            yield message
 
         for child in value.values():
-            yield from error_messages(child)
+            yield from _error_messages(child)
 
     elif isinstance(value, list):
         for child in value:
-            yield from error_messages(child)
+            yield from _error_messages(child)
 
 
-def validate_x12(text: str) -> tuple[bool, list[str] | None]:
+def validate_x12(text: str) -> ValidationResult:
     report = StringIO()
+    tree = _SegmentTree()
 
     with StringIO(text) as source:
         valid = x12n_document(
@@ -34,75 +98,51 @@ def validate_x12(text: str) -> tuple[bool, list[str] | None]:
             fd_997=None,
             fd_html=None,
             fd_json=report,
+            callback=tree.add_validated,
         )
 
     if valid:
-        return True, None
+        if tree.callback_error is not None:
+            raise tree.callback_error
+        return tree.root, None
 
-    if not report.getvalue().strip():
-        return False, ["EDI validation failed; no report was produced."]
+    report_text = report.getvalue()
+    if not report_text.strip():
+        return None, ["EDI validation failed; no report was produced."]
 
-    reasons = list(error_messages(json.loads(report.getvalue())))
+    reasons = list(_error_messages(json.loads(report_text)))
 
-    return False, reasons or ["Pyx12 validation failed without diagnostic details."]
+    return None, reasons or ["Pyx12 validation failed without diagnostic details."]
 
 
 def parse_edi(file_path: str) -> dict:
-    root = {}
-    active = []
-
-    with open(file_path, "r", encoding="utf-8") as source:
+    path = Path(file_path)
+    tree = _SegmentTree()
+    with path.open(encoding="utf-8") as source:
         reader = X12ContextReader(params(), errh_null(), source)
-
         for node in reader.iter_segments():
-            segment = node.seg_data
-            seg_id = segment.get_seg_id()
-            path = node.cur_path.strip("/").split("/")[:-1]
-            starts = {loop.id for loop in node.start_loops}
-
-            if seg_id in {"ISA", "GS", "ST"}:
-                starts.add(f"{seg_id}_LOOP")
-
-            common = 0
-            while (
-                common < min(len(active), len(path))
-                and active[common][0] == path[common]
-                and path[common] not in starts
-            ):
-                common += 1
-
-            del active[common:]
-            parent = active[-1][1] if active else root
-
-            for loop_id in path[common:]:
-                instance = {}
-                parent.setdefault(loop_id, []).append(instance)
-                active.append((loop_id, instance))
-                parent = instance
-
-            parent.setdefault(seg_id, []).append(
-                {
-                    f"{seg_id}{index:02d}": (
-                        [part.get_value() for part in element.elements]
-                        if element.is_composite()
-                        else element.get_value()
-                    )
-                    for index, element in enumerate(segment.elements, 1)
-                }
+            tree.add(
+                node.seg_data,
+                node.cur_path.strip("/").split("/")[:-1],
+                {loop.id for loop in node.start_loops},
             )
-
-    return {
-        "source_file": Path(file_path).name,
-        "ingested_at": datetime.now(UTC).isoformat(),
-        "data": root,
-    }
+    return _document(path, tree.root)
 
 
-def ingest_edi_files(filepath: str, validator) -> tuple[str | dict] | None:
-    valid, reasons = validator(filepath)
+def ingest_edi_files(
+    filepath: str, validator: Callable[[str], ValidationResult]
+) -> tuple[str, dict] | tuple[None, None]:
+    
+    path = Path(filepath)
+    try:
+        text = path.read_text(encoding="utf-8", newline="")
+    except UnicodeDecodeError:
+        quarantine(filepath, ["EDI input must use valid UTF-8 encoding."])
+        return None, None
 
-    if not valid:
+    data, reasons = validator(text)
+    if data is None:
         quarantine(filepath, reasons)
         return None, None
 
-    return filepath, parse_edi(filepath)
+    return filepath, _document(path, data)

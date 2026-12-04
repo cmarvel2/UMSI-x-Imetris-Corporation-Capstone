@@ -1,6 +1,9 @@
 from decimal import Decimal, InvalidOperation
 
-from umsi_x_imetris_corporation_capstone.common.edi_parser import validate_x12
+from umsi_x_imetris_corporation_capstone.common.edi_parser import (
+    ValidationResult,
+    validate_x12,
+)
 
 
 def edi834_totals(segments: list[list[str]]) -> list[str]:
@@ -214,16 +217,13 @@ def edi834_gap_errors(text: str) -> list[str]:
     return errors + edi834_totals(segments)
 
 
-def validate_edi834(filepath: str) -> tuple[bool, list[str] | None]:
-    try:
-        with open(filepath, encoding="ascii", newline="") as source:
-            text = source.read()
-    except UnicodeDecodeError:
-        return False, ["EDI input must use ASCII encoding."]
+def validate_edi834(text: str) -> ValidationResult:
+    if not text.isascii():
+        return None, ["EDI input must use ASCII encoding."]
 
     reasons = edi834_gap_errors(text)
 
     if reasons:
-        return False, reasons
+        return None, reasons
 
     return validate_x12(text)
