@@ -31,6 +31,8 @@ This Data Engineering, Machine Learning and Analytics project focuses on transfo
 
 - Run ```docker compose up --build -d``` to build and start the docker images that airflow & our code along with the postgres database will run on in the background
 
+- Follow the airflow login instructions below, navigate to the dags tab and click the slider to turn both of them on. This will automate file ingestion and checking the schema for if a plan is active or not.
+
 ### When developing
 - Run ```docker compose up -d``` to start & restart containers again without rebuilding images with any current code changes
 
