@@ -1,0 +1,2 @@
+ALTER TABLE coverage_data
+ADD COLUMN is_active BOOLEAN DEFAULT TRUE;

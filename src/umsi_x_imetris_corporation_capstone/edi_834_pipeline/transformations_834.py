@@ -8,6 +8,7 @@ def transaction_data(edi_dictionary: dict) -> list[dict]:
     source_file = edi_dictionary["source_file"]
 
     for interchange in edi_dictionary["data"]["ISA_LOOP"]:
+        isa_control = interchange["ISA"][0]["ISA13"]
         for group in interchange["GS_LOOP"]:
             for transaction in group["ST_LOOP"]:
                 header = transaction["HEADER"][0]
@@ -15,8 +16,9 @@ def transaction_data(edi_dictionary: dict) -> list[dict]:
                 effective_date = dates.get("007")
                 rows.append(
                     {
+                        "transaction_index": len(rows) + 1,
                         "source_file": source_file,
-                        "isa_control": interchange["ISA"][0]["ISA13"],
+                        "isa_control": isa_control,
                         "gs_control": group["GS"][0]["GS06"],
                         "st_control": transaction["ST"][0]["ST02"],
                         "batch_reference": header["BGN"][0]["BGN02"],
@@ -31,26 +33,35 @@ def transaction_data(edi_dictionary: dict) -> list[dict]:
     return rows
 
 
-def member_data(edi_dictionary: dict) -> list[dict]:
-    members = (
-        member
+def _transaction_members(edi_dictionary: dict):
+    transactions = (
+        transaction
         for interchange in edi_dictionary["data"]["ISA_LOOP"]
         for group in interchange["GS_LOOP"]
         for transaction in group["ST_LOOP"]
-        for detail in transaction.get("DETAIL", [])
-        for member in detail.get("2000", [])
     )
+    for transaction_index, transaction in enumerate(transactions, 1):
+        for detail in transaction.get("DETAIL", []):
+            for member in detail.get("2000", []):
+                yield transaction_index, member
+
+
+def member_data(edi_dictionary: dict) -> list[dict]:
     rows = []
 
-    for member in members:
+    for transaction_index, member in _transaction_members(edi_dictionary):
         ins = member["INS"][0]
-        name = member["2100A"][0]["NM1"][0]
+        residence = member["2100A"][0]
+        name = residence["NM1"][0]
+        street = next(iter(residence.get("N3", [])), {})
+        locality = next(iter(residence.get("N4", [])), {})
         subscriber_id = next(
             (ref["REF02"] for ref in member.get("REF", []) if ref["REF01"] == "0F"),
             None,
         )
         rows.append(
             {
+                "transaction_index": transaction_index,
                 "subscriber_id": subscriber_id,
                 "edi_member_id": name.get("NM109"),
                 "first_name": name.get("NM104"),
@@ -58,6 +69,12 @@ def member_data(edi_dictionary: dict) -> list[dict]:
                 "is_subscriber": ins["INS01"] == "Y",
                 "relationship_code": ins["INS02"],
                 "maintenance_type": ins["INS03"],
+                "address_line_1": street.get("N301") or None,
+                "address_line_2": street.get("N302") or None,
+                "city": locality.get("N401") or None,
+                "state_code": locality.get("N402") or None,
+                "postal_code": locality.get("N403") or None,
+                "country_code": locality.get("N404") or None,
             }
         )
 
@@ -65,29 +82,39 @@ def member_data(edi_dictionary: dict) -> list[dict]:
 
 
 def coverage_data(edi_dictionary: dict) -> list[dict]:
-    coverages = (
-        coverage
-        for interchange in edi_dictionary["data"]["ISA_LOOP"]
-        for group in interchange["GS_LOOP"]
-        for transaction in group["ST_LOOP"]
-        for detail in transaction.get("DETAIL", [])
-        for member in detail.get("2000", [])
-        for coverage in member.get("2300", [])
-    )
     rows = []
 
-    for coverage in coverages:
+    coverages = (
+        (transaction_index, member, coverage)
+        for transaction_index, member in _transaction_members(edi_dictionary)
+        for coverage in member.get("2300", [])
+    )
+    for transaction_index, member, coverage in coverages:
         hd = coverage["HD"][0]
+        references = {}
+        for ref in coverage.get("REF", []):
+            qualifier = ref["REF01"]
+            value = ref.get("REF02")
+            if (
+                qualifier in {"CE", "1L"}
+                and value
+                and references.setdefault(qualifier, value) != value
+            ):
+                raise ValueError(f"Conflicting coverage references for REF*{qualifier}")
         dates = {dtp["DTP01"]: dtp["DTP03"] for dtp in coverage.get("DTP", [])}
         start = dates.get("348")
         end = dates.get("349")
 
         rows.append(
             {
+                "transaction_index": transaction_index,
+                "edi_member_id": member["2100A"][0]["NM1"][0].get("NM109"),
+                "plan_id": references.get("CE"),
+                "policy_id": references.get("1L"),
                 "maintenance_type": hd["HD01"],
                 "coverage_type": hd["HD03"],
-                "plan_description": hd.get("HD04"),
-                "coverage_tier": hd.get("HD05"),
+                "plan_description": hd.get("HD04") or None,
+                "coverage_tier": hd.get("HD05") or None,
                 "coverage_start_date": date.fromisoformat(start)
                 if start is not None
                 else None,

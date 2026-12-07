@@ -85,11 +85,13 @@ def test_coverage_dates_follow_qualifiers_and_identical_plan_rows_are_preserved(
     }
     group = member_update["data"]["ISA_LOOP"][0]["GS_LOOP"][0]
     members = group["ST_LOOP"][0]["DETAIL"][0]["2000"]
-    for first_name in ("LEE", "SAM"):
+    for first_name, member_id in (("LEE", "000124"), ("SAM", "000125")):
         members.append(
             {
                 **members[0],
-                "2100A": [{"NM1": [{"NM103": "DOE", "NM104": first_name}]}],
+                "2100A": [
+                    {"NM1": [{"NM103": "DOE", "NM104": first_name, "NM109": member_id}]}
+                ],
                 "2300": [plan],
             }
         )
@@ -97,12 +99,17 @@ def test_coverage_dates_follow_qualifiers_and_identical_plan_rows_are_preserved(
     expected = {
         "maintenance_type": "024",
         "coverage_type": "HLT",
+        "plan_id": None,
+        "policy_id": None,
         "plan_description": None,
         "coverage_tier": None,
         "coverage_start_date": date(2026, 1, 1),
         "coverage_end_date": date(2026, 6, 30),
     }
-    assert coverage_data(member_update) == [expected, expected]
+    assert coverage_data(member_update) == [
+        {**expected, "transaction_index": 1, "edi_member_id": "000124"},
+        {**expected, "transaction_index": 1, "edi_member_id": "000125"},
+    ]
 
 
 @pytest.mark.parametrize(
