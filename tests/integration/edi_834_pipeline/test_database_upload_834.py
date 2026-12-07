@@ -1,5 +1,5 @@
 import os
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -468,6 +468,53 @@ def test_interval_enforced_after_partial_update(postgres_connection, enrollment_
             "SELECT is_active FROM coverage_with_status WHERE coverage_id=%s",
             (coverage_id,),
         ).fetchone() == (expected,)
+
+
+def test_refresh_coverage_status_uses_the_utc_day(postgres_connection, enrollment_file):
+    member, write = enrollment_file
+    run_edi834_pipeline(write("enroll.edi"))
+    (member_id,) = postgres_connection.execute(
+        "SELECT member_id FROM member_data WHERE edi_member_id = %s", (member,)
+    ).fetchone()
+    # Pick a session time zone whose local date differs from UTC at execution.
+    postgres_connection.execute("""
+        SELECT set_config('TimeZone',
+            CASE WHEN (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')::time < TIME '12:00'
+                THEN 'Etc/GMT+12' ELSE 'Pacific/Kiritimati' END, true)
+    """)
+    today, local_day = postgres_connection.execute(
+        "SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')::date, CURRENT_DATE"
+    ).fetchone()
+    assert local_day != today
+    yesterday = today - timedelta(days=1)
+    tomorrow = today + timedelta(days=1)
+    with postgres_connection.cursor() as cursor:
+        cursor.executemany(
+            """
+            INSERT INTO coverage_data (
+                member_id, plan_id, policy_id, coverage_start_date, coverage_end_date, status
+            ) VALUES (%s, %s, 'policy', %s, %s, %s)
+            """,
+            [
+                (member_id, "starts-today", today, None, "INACTIVE"),
+                (member_id, "ends-today", yesterday, today, None),
+                (member_id, "expired", yesterday, yesterday, "ACTIVE"),
+                (member_id, "future", tomorrow, None, "ACTIVE"),
+                (member_id, "unknown-start", None, None, None),
+            ],
+        )
+
+    database_upload_834.refresh_coverage_status()
+
+    assert dict(postgres_connection.execute(
+        "SELECT plan_id, status FROM coverage_data WHERE member_id = %s", (member_id,)
+    ).fetchall()) == {
+        "starts-today": "ACTIVE",
+        "ends-today": "ACTIVE",
+        "expired": "INACTIVE",
+        "future": None,
+        "unknown-start": None,
+    }
 
 
 @pytest.mark.parametrize(

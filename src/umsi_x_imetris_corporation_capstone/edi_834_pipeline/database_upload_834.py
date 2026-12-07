@@ -47,6 +47,22 @@ class EnrollmentMatchError(ValueError):
     """An enrollment change could not be applied to a specific plan."""
 
 
+def refresh_coverage_status() -> None:
+    status = """
+        CASE
+            WHEN coverage_end_date < utc.today THEN 'INACTIVE'
+            WHEN coverage_start_date <= utc.today THEN 'ACTIVE'
+        END
+    """
+    with database.database_connection() as connection:
+        connection.execute(f"""
+            UPDATE coverage_data
+            SET status = {status}
+            FROM (SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')::date AS today) AS utc
+            WHERE status IS DISTINCT FROM {status}
+        """)
+
+
 def insert_transactions(
     cursor: Cursor, rows: list[dict], delivery_id: UUID | None = None
 ) -> dict[int, int]:
