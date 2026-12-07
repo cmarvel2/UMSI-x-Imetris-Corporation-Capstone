@@ -1,24 +1,13 @@
 import os
-import sys
 from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
 from tests.scenarios import scenario_file
+from umsi_x_imetris_corporation_capstone.common import database
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "src"))
-
-
-def pytest_configure(config):
-    config.addinivalue_line(
-        "markers", "unit: isolated logic; Pyx12 and database boundaries are replaced"
-    )
-    config.addinivalue_line(
-        "markers",
-        "integration: real EDI files and Pyx12; database cases use the application's POSTGRES_* settings",
-    )
 
 
 @pytest.fixture
@@ -31,9 +20,6 @@ def edi834_text():
 
 @pytest.fixture
 def postgres_connection(monkeypatch):
-    """Use prototype settings from the environment or .env, with rollback."""
-    from umsi_x_imetris_corporation_capstone.common import database
-
     # Read only PostgreSQL settings. Exported values take priority over .env.
     settings = {"POSTGRES_HOST": "localhost", "POSTGRES_PORT": "5433"}
     environment_file = PROJECT_ROOT / ".env"

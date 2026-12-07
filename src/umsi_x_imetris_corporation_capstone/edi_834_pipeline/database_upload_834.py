@@ -1,54 +1,45 @@
-from contextlib import ExitStack
 from itertools import batched
+from uuid import UUID
 
 from psycopg import Cursor
+from psycopg.errors import CheckViolation, UniqueViolation
 
 from umsi_x_imetris_corporation_capstone.common import database
 
 _COVERAGE_BATCH_SIZE = 512
-_INSERT_COVERAGE = """
-    INSERT INTO coverage_data (
-        member_id, plan_id, policy_id, maintenance_type,
-        coverage_type, plan_description, coverage_tier, coverage_start_date,
-        coverage_end_date, is_active
-    ) VALUES (
-        %(member_id)s, %(plan_id)s, %(policy_id)s,
-        %(maintenance_type)s, %(coverage_type)s, %(plan_description)s, %(coverage_tier)s,
-        %(coverage_start_date)s, %(coverage_end_date)s,
-        COALESCE(%(coverage_end_date)s::date, 'infinity'::date) >= CURRENT_DATE
-    )
-    ON CONFLICT (member_id, plan_id, policy_id)
-    DO UPDATE SET
-        maintenance_type = EXCLUDED.maintenance_type,
-        coverage_type = EXCLUDED.coverage_type,
-        plan_description = COALESCE(EXCLUDED.plan_description, coverage_data.plan_description),
-        coverage_tier = COALESCE(EXCLUDED.coverage_tier, coverage_data.coverage_tier),
-        coverage_start_date = COALESCE(EXCLUDED.coverage_start_date, coverage_data.coverage_start_date),
-        coverage_end_date = COALESCE(EXCLUDED.coverage_end_date, coverage_data.coverage_end_date),
-        is_active = COALESCE(
-            EXCLUDED.coverage_end_date, coverage_data.coverage_end_date, 'infinity'::date
-        ) >= CURRENT_DATE
-"""
-_UPDATE_COVERAGE = """
-    UPDATE coverage_data
-    SET maintenance_type = %(maintenance_type)s,
-        coverage_type = %(coverage_type)s,
-        plan_description = COALESCE(%(plan_description)s, plan_description),
-        coverage_tier = COALESCE(%(coverage_tier)s, coverage_tier),
-        coverage_start_date = COALESCE(%(coverage_start_date)s, coverage_start_date),
-        coverage_end_date = CASE
-            WHEN %(maintenance_type)s = '025' THEN %(coverage_end_date)s::date
-            ELSE COALESCE(%(coverage_end_date)s::date, coverage_end_date)
-        END,
-        is_active = CASE
-            WHEN %(maintenance_type)s = '025' THEN
-                COALESCE(%(coverage_end_date)s::date, 'infinity'::date) >= CURRENT_DATE
-            ELSE COALESCE(%(coverage_end_date)s::date, coverage_end_date, 'infinity'::date)
-                >= CURRENT_DATE
-        END
-    WHERE member_id = %(member_id)s
-      AND plan_id = %(plan_id)s
-      AND policy_id = %(policy_id)s
+_SUPPORTED_MAINTENANCE = {"001", "021", "024", "025"}
+_MERGE_COVERAGE = """
+    MERGE INTO coverage_data c
+    USING (SELECT %(member_id)s::uuid AS member_id, %(plan_id)s::text AS plan_id,
+                  %(policy_id)s::text AS policy_id, %(coverage_type)s::text AS line,
+                  %(plan_description)s::text AS description, %(coverage_tier)s::text AS tier,
+                  %(maintenance_type)s::text AS action, %(coverage_start_date)s::date AS starts,
+                  %(coverage_end_date)s::date AS ends) s
+    ON c.member_id = s.member_id
+       AND (c.plan_id IS NULL OR s.plan_id IS NULL OR c.plan_id = s.plan_id)
+       AND (c.policy_id IS NULL OR s.policy_id IS NULL OR c.policy_id = s.policy_id)
+       AND CASE
+           WHEN c.plan_id = s.plan_id AND c.policy_id = s.policy_id THEN TRUE
+           ELSE c.coverage_type = s.line AND CASE
+               WHEN s.description IS NOT NULL THEN c.plan_description = s.description
+               ELSE (s.plan_id IS NULL OR c.plan_id = s.plan_id)
+                    AND (s.policy_id IS NULL OR c.policy_id = s.policy_id)
+           END
+       END
+    WHEN MATCHED THEN UPDATE SET
+        plan_id = COALESCE(s.plan_id, c.plan_id), policy_id = COALESCE(s.policy_id, c.policy_id),
+        maintenance_type = s.action, coverage_type = s.line,
+        plan_description = COALESCE(s.description, c.plan_description),
+        coverage_tier = COALESCE(s.tier, c.coverage_tier),
+        coverage_start_date = COALESCE(s.starts, c.coverage_start_date),
+        coverage_end_date = CASE WHEN s.action = '025' THEN s.ends
+                                 ELSE COALESCE(s.ends, c.coverage_end_date) END
+    WHEN NOT MATCHED AND s.action = '021' THEN INSERT
+        (member_id, plan_id, policy_id, maintenance_type, coverage_type, plan_description,
+         coverage_tier, coverage_start_date, coverage_end_date)
+    VALUES (s.member_id, s.plan_id, s.policy_id, s.action, s.line, s.description,
+            s.tier, s.starts, s.ends)
+    RETURNING c.coverage_id
 """
 
 
@@ -56,7 +47,9 @@ class EnrollmentMatchError(ValueError):
     """An enrollment change could not be applied to a specific plan."""
 
 
-def insert_transactions(cursor: Cursor, rows: list[dict]) -> dict[int, int]:
+def insert_transactions(
+    cursor: Cursor, rows: list[dict], delivery_id: UUID | None = None
+) -> dict[int, int]:
     if not rows:
         return {}
 
@@ -64,14 +57,14 @@ def insert_transactions(cursor: Cursor, rows: list[dict]) -> dict[int, int]:
         """
         INSERT INTO transaction_data (
             transaction_index, source_file, isa_control, gs_control, st_control,
-            batch_reference, file_effective_date
+            batch_reference, file_effective_date, delivery_id
         ) VALUES (
             %(transaction_index)s, %(source_file)s, %(isa_control)s, %(gs_control)s,
-            %(st_control)s, %(batch_reference)s, %(file_effective_date)s
+            %(st_control)s, %(batch_reference)s, %(file_effective_date)s, %(delivery_id)s
         )
         RETURNING transaction_id
         """,
-        rows,
+        ({**row, "delivery_id": delivery_id} for row in rows),
         returning=True,
     )
     return {
@@ -82,7 +75,7 @@ def insert_transactions(cursor: Cursor, rows: list[dict]) -> dict[int, int]:
 
 def upsert_members(
     cursor: Cursor, rows: list[dict], transaction_ids: dict[int, int]
-) -> dict[str, int]:
+) -> dict[str, UUID]:
     if not rows:
         return {}
 
@@ -101,14 +94,20 @@ def upsert_members(
         INSERT INTO member_data (
             transaction_id, subscriber_id, edi_member_id, first_name, last_name, is_subscriber,
             relationship_code, maintenance_type, address_line_1, address_line_2,
-            city, state_code, postal_code, country_code
-        ) VALUES (
+            city, state_code, postal_code, country_code, id_qualifier, id_namespace
+        ) SELECT
             %(transaction_id)s, %(subscriber_id)s, %(edi_member_id)s,
             %(first_name)s, %(last_name)s, %(is_subscriber)s,
             %(relationship_code)s, %(maintenance_type)s, %(address_line_1)s,
-            %(address_line_2)s, %(city)s, %(state_code)s, %(postal_code)s, %(country_code)s
+            %(address_line_2)s, %(city)s, %(state_code)s, %(postal_code)s, %(country_code)s, %(id_qualifier)s, 'US-SSA'
+        WHERE NOT EXISTS (
+            SELECT 1 FROM member_data WHERE edi_member_id = %(edi_member_id)s AND id_namespace IS NULL
         )
-        ON CONFLICT (edi_member_id)
+        AND (%(maintenance_type)s = '021' OR EXISTS (
+            SELECT 1 FROM member_data WHERE edi_member_id = %(edi_member_id)s
+              AND id_qualifier = %(id_qualifier)s AND id_namespace = 'US-SSA'
+        ))
+        ON CONFLICT ON CONSTRAINT member_external_key
         DO UPDATE SET
             transaction_id = EXCLUDED.transaction_id,
             subscriber_id = COALESCE(NULLIF(EXCLUDED.subscriber_id, ''), member_data.subscriber_id),
@@ -139,75 +138,72 @@ def upsert_members(
         ),
         returning=True,
     )
-    return {
-        row["edi_member_id"]: result.fetchone()[0]
-        for row, result in zip(rows, cursor.results(), strict=True)
-    }
+    member_ids = {}
+    for row, result in zip(rows, cursor.results(), strict=True):
+        match = result.fetchone()
+        if match is None:
+            raise EnrollmentMatchError(
+                "Member did not match a known identity, or its legacy namespace is unresolved."
+            )
+        member_ids[row["edi_member_id"]] = match[0]
+    return member_ids
 
 
 def upsert_coverages(
     cursor: Cursor,
     rows: list[dict],
-    member_ids: dict[str, int],
+    member_ids: dict[str, UUID],
 ) -> None:
-    if not rows:
-        return
-
-    connection = cursor.connection
-    with connection.pipeline() as pipeline:
-        for batch in batched(rows, _COVERAGE_BATCH_SIZE):
-            with ExitStack() as pending:
-                results = []
-                for row in batch:
-                    statement = (
-                        _INSERT_COVERAGE
-                        if row["maintenance_type"] == "021"
-                        else _UPDATE_COVERAGE
-                    )
-                    result = pending.enter_context(connection.cursor())
-                    result.execute(
-                        statement,
-                        {
-                            **row,
-                            "member_id": member_ids[row["edi_member_id"]],
-                        },
-                    )
-                    results.append(result)
-
-                # Each cursor keeps its own rowcount until PostgreSQL replies.
-                pipeline.sync()
-                if any(result.rowcount != 1 for result in results):
-                    raise EnrollmentMatchError(
-                        "Coverage change did not match one existing enrollment with those plan and policy references."
-                    )
+    seen = set()
+    # Each change can depend on earlier changes. Bound the buffered results
+    # without combining statements or changing their order.
+    for batch in batched(rows, _COVERAGE_BATCH_SIZE):
+        cursor.executemany(
+            _MERGE_COVERAGE,
+            ({**row, "member_id": member_ids[row["edi_member_id"]]} for row in batch),
+            returning=True,
+        )
+        for row, result in zip(batch, cursor.results(), strict=True):
+            if result.rowcount != 1:
+                raise EnrollmentMatchError(
+                    "Coverage did not match exactly one enrollment."
+                )
+            key = (row["transaction_index"], result.fetchone()[0])
+            if key in seen:
+                raise EnrollmentMatchError("Repeated coverage in one transaction.")
+            seen.add(key)
 
 
 def upload_edi834(
-    members: list[dict], transactions: list[dict], coverages: list[dict]
+    members: list[dict],
+    transactions: list[dict],
+    coverages: list[dict],
+    *,
+    delivery_id: UUID | None = None,
+    source_file: str | None = None,
 ) -> None:
     """Apply one feed's enrollment changes in a single database transaction."""
     for member in members:
         if not member["edi_member_id"]:
             raise EnrollmentMatchError("Member is missing an NM109 identifier.")
-    coverage_keys = set()
+        if member["id_qualifier"] != "34":
+            raise EnrollmentMatchError(
+                f"No assigning namespace is defined for NM108={member['id_qualifier']!r}."
+            )
+        if member["maintenance_type"] not in _SUPPORTED_MAINTENANCE:
+            raise EnrollmentMatchError(
+                f"Unsupported member maintenance type {member['maintenance_type']}."
+            )
     for coverage in coverages:
-        if not coverage["plan_id"] or not coverage["policy_id"]:
-            raise EnrollmentMatchError(
-                "Coverage requires both loop 2300 REF*CE and REF*1L identifiers."
-            )
-        key = (
-            coverage["transaction_index"],
-            coverage["edi_member_id"],
-            coverage["plan_id"],
-            coverage["policy_id"],
-        )
-        if key in coverage_keys:
-            raise EnrollmentMatchError(
-                "A member has repeated plan and policy references in one transaction."
-            )
-        coverage_keys.add(key)
         action = coverage["maintenance_type"]
-        if action not in {"001", "021", "024", "025"}:
+        if action == "021" and not (
+            coverage["plan_description"]
+            or (coverage["plan_id"] and coverage["policy_id"])
+        ):
+            raise EnrollmentMatchError(
+                "Coverage addition without both references requires a plan description."
+            )
+        if action not in _SUPPORTED_MAINTENANCE:
             raise EnrollmentMatchError(
                 f"Coverage maintenance type {action} is unsupported."
             )
@@ -217,6 +213,22 @@ def upload_edi834(
             )
 
     with database.database_connection() as connection, connection.cursor() as cursor:
-        transaction_ids = insert_transactions(cursor, transactions)
+        if not database.claim_delivery(cursor, delivery_id, source_file):
+            return
+
+        transaction_ids = insert_transactions(cursor, transactions, delivery_id)
         member_ids = upsert_members(cursor, members, transaction_ids)
-        upsert_coverages(cursor, coverages, member_ids)
+        try:
+            upsert_coverages(cursor, coverages, member_ids)
+        except CheckViolation as exc:
+            if exc.diag.constraint_name != "coverage_interval":
+                raise
+            raise EnrollmentMatchError(
+                "Coverage end date precedes coverage start date."
+            ) from exc
+        except UniqueViolation as exc:
+            if exc.diag.constraint_name != "coverage_identity_key":
+                raise
+            raise EnrollmentMatchError(
+                "Coverage identity matches multiple enrollments."
+            ) from exc

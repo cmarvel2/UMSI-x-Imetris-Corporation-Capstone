@@ -130,19 +130,20 @@ def parse_edi(file_path: str) -> dict:
 
 
 def ingest_edi_files(
-    filepath: str, validator: Callable[[str], ValidationResult]
+    filepath: str, validator: Callable[[str], ValidationResult], *, reject=None
 ) -> tuple[str, dict] | tuple[None, None]:
 
     path = Path(filepath)
+    reject = reject or quarantine
     try:
         text = path.read_text(encoding="utf-8", newline="")
     except UnicodeDecodeError:
-        quarantine(filepath, ["EDI input must use valid UTF-8 encoding."])
+        reject(filepath, ["EDI input must use valid UTF-8 encoding."])
         return None, None
 
     data, reasons = validator(text)
     if data is None:
-        quarantine(filepath, reasons)
+        reject(filepath, reasons)
         return None, None
 
     return filepath, _document(path, data)

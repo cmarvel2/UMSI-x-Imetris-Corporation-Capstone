@@ -75,15 +75,10 @@ def edi834_gap_errors(text: str) -> list[str]:
 
     chunks = text.split(terminator)
 
-    if chunks[-1].strip("\r\n"):
+    if chunks.pop().strip("\r\n"):
         return ["Unterminated content remains after the last segment."]
 
-    raw_segments = [chunk.lstrip("\r\n") for chunk in chunks[:-1]]
-
-    if any(not raw for raw in raw_segments):
-        return ["File contains an empty segment."]
-
-    segments = [raw.split(element) for raw in raw_segments]
+    segments = []
 
     parents = {
         "ISA": [],
@@ -122,7 +117,12 @@ def edi834_gap_errors(text: str) -> list[str]:
     groups = transactions = 0
     errors = []
 
-    for number, (raw, fields) in enumerate(zip(raw_segments, segments), 1):
+    for number, chunk in enumerate(chunks, 1):
+        raw = chunk.lstrip("\r\n")
+        if not raw:
+            return ["File contains an empty segment."]
+        fields = raw.split(element)
+        segments.append(fields)
         tag = fields[0]
 
         if "\r" in raw or "\n" in raw:
@@ -147,6 +147,10 @@ def edi834_gap_errors(text: str) -> list[str]:
 
             stack.append(tag)
 
+            for index, expected in required_headers[tag].items():
+                if len(fields) <= index or fields[index] != expected:
+                    errors.append(f"Segment {number}: {tag}{index:02d} must be {expected}.")
+
             if tag == "ISA":
                 groups = 0
             elif tag == "GS":
@@ -159,10 +163,9 @@ def edi834_gap_errors(text: str) -> list[str]:
             if not stack or stack[-1] != trailers[tag]:
                 return [f"Segment {number}: unexpected {tag}."]
 
-            if tag == "GE" and transactions == 0:
-                return [f"Segment {number}: functional group has no transactions."]
-
             if tag == "GE":
+                if transactions == 0:
+                    return [f"Segment {number}: functional group has no transactions."]
                 count = fields[1] if len(fields) > 1 else ""
                 if not count.isascii() or not count.isdecimal():
                     return [
@@ -180,23 +183,23 @@ def edi834_gap_errors(text: str) -> list[str]:
         elif stack != ["ISA", "GS", "ST"]:
             return [f"Segment {number}: {tag} is outside a transaction."]
 
-        for index, expected in required_headers.get(tag, {}).items():
-            if len(fields) <= index or fields[index] != expected:
-                errors.append(f"Segment {number}: {tag}{index:02d} must be {expected}.")
-
         if tag == "ISA":
             continue
 
         for index, value in enumerate(fields[1:], 1):
+            repeats = repetition in value
+            is_dmg_composite = tag == "DMG" and index == 5
+            if not repeats and not is_dmg_composite:
+                continue
             location = f"Segment {number}, {tag}{index:02d}"
 
-            if repetition in value:
+            if repeats:
                 errors.append(
                     f"{location}: repetitions are unsupported by the current "
                     "parser; this is a pipeline limitation."
                 )
 
-            if tag == "DMG" and index == 5:
+            if is_dmg_composite:
                 for occurrence in value.split(repetition):
                     parts = occurrence.split(component)
 

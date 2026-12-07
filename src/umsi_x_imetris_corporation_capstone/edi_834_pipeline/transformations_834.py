@@ -3,47 +3,55 @@ from datetime import date
 from umsi_x_imetris_corporation_capstone.common.database import quarantine
 
 
+class EnrollmentDataError(ValueError):
+    """A source value cannot be mapped to a supported enrollment."""
+
+
+def _date(value: str | None) -> date | None:
+    try:
+        return date.fromisoformat(value) if value is not None else None
+    except ValueError as exc:
+        raise EnrollmentDataError(str(exc)) from exc
+
+
+def _transactions(edi_dictionary: dict):
+    for interchange in edi_dictionary["data"]["ISA_LOOP"]:
+        for group in interchange["GS_LOOP"]:
+            for transaction in group["ST_LOOP"]:
+                yield interchange, group, transaction
+
+
 def transaction_data(edi_dictionary: dict) -> list[dict]:
     rows = []
     source_file = edi_dictionary["source_file"]
-
-    for interchange in edi_dictionary["data"]["ISA_LOOP"]:
-        isa_control = interchange["ISA"][0]["ISA13"]
-        for group in interchange["GS_LOOP"]:
-            for transaction in group["ST_LOOP"]:
-                header = transaction["HEADER"][0]
-                dates = {dtp["DTP01"]: dtp["DTP03"] for dtp in header.get("DTP", [])}
-                effective_date = dates.get("007")
-                rows.append(
-                    {
-                        "transaction_index": len(rows) + 1,
-                        "source_file": source_file,
-                        "isa_control": isa_control,
-                        "gs_control": group["GS"][0]["GS06"],
-                        "st_control": transaction["ST"][0]["ST02"],
-                        "batch_reference": header["BGN"][0]["BGN02"],
-                        "file_effective_date": (
-                            date.fromisoformat(effective_date)
-                            if effective_date is not None
-                            else None
-                        ),
-                    }
-                )
-
+    for index, (interchange, group, transaction) in enumerate(
+        _transactions(edi_dictionary), 1
+    ):
+        header = transaction["HEADER"][0]
+        beginning = header["BGN"][0]
+        action = beginning.get("BGN08")
+        if action != "2":
+            raise EnrollmentDataError(f"Unsupported BGN08 action {action!r}.")
+        dates = {dtp["DTP01"]: dtp["DTP03"] for dtp in header.get("DTP", [])}
+        rows.append(
+            {
+                "transaction_index": index,
+                "source_file": source_file,
+                "isa_control": interchange["ISA"][0]["ISA13"],
+                "gs_control": group["GS"][0]["GS06"],
+                "st_control": transaction["ST"][0]["ST02"],
+                "batch_reference": beginning["BGN02"],
+                "file_effective_date": _date(dates.get("007")),
+            }
+        )
     return rows
 
 
 def _transaction_members(edi_dictionary: dict):
-    transactions = (
-        transaction
-        for interchange in edi_dictionary["data"]["ISA_LOOP"]
-        for group in interchange["GS_LOOP"]
-        for transaction in group["ST_LOOP"]
-    )
-    for transaction_index, transaction in enumerate(transactions, 1):
+    for index, (_, _, transaction) in enumerate(_transactions(edi_dictionary), 1):
         for detail in transaction.get("DETAIL", []):
             for member in detail.get("2000", []):
-                yield transaction_index, member
+                yield index, member
 
 
 def member_data(edi_dictionary: dict) -> list[dict]:
@@ -64,6 +72,7 @@ def member_data(edi_dictionary: dict) -> list[dict]:
                 "transaction_index": transaction_index,
                 "subscriber_id": subscriber_id,
                 "edi_member_id": name.get("NM109"),
+                "id_qualifier": name.get("NM108"),
                 "first_name": name.get("NM104"),
                 "last_name": name.get("NM103"),
                 "is_subscriber": ins["INS01"] == "Y",
@@ -95,16 +104,11 @@ def coverage_data(edi_dictionary: dict) -> list[dict]:
         for ref in coverage.get("REF", []):
             qualifier = ref["REF01"]
             value = ref.get("REF02")
-            if (
-                qualifier in {"CE", "1L"}
-                and value
-                and references.setdefault(qualifier, value) != value
-            ):
-                raise ValueError(f"Conflicting coverage references for REF*{qualifier}")
+            if qualifier not in {"CE", "1L"} or not value:
+                continue
+            if references.setdefault(qualifier, value) != value:
+                raise EnrollmentDataError(f"Conflicting coverage references for REF*{qualifier}")
         dates = {dtp["DTP01"]: dtp["DTP03"] for dtp in coverage.get("DTP", [])}
-        start = dates.get("348")
-        end = dates.get("349")
-
         rows.append(
             {
                 "transaction_index": transaction_index,
@@ -115,12 +119,8 @@ def coverage_data(edi_dictionary: dict) -> list[dict]:
                 "coverage_type": hd["HD03"],
                 "plan_description": hd.get("HD04") or None,
                 "coverage_tier": hd.get("HD05") or None,
-                "coverage_start_date": date.fromisoformat(start)
-                if start is not None
-                else None,
-                "coverage_end_date": date.fromisoformat(end)
-                if end is not None
-                else None,
+                "coverage_start_date": _date(dates.get("348")),
+                "coverage_end_date": _date(dates.get("349")),
             }
         )
 
@@ -128,19 +128,17 @@ def coverage_data(edi_dictionary: dict) -> list[dict]:
 
 
 def transform_edi834_files(
-    filepath: str, edi_dictionary: dict
+    filepath: str, edi_dictionary: dict, *, reject=None
 ) -> tuple[list[dict], list[dict], list[dict]] | None:
-    stage = "member"
+    stage = "transaction"
     try:
-        df_mem = member_data(edi_dictionary)
-
-        stage = "transaction"
-        df_tran = transaction_data(edi_dictionary)
-
+        transactions = transaction_data(edi_dictionary)
+        stage = "member"
+        members = member_data(edi_dictionary)
         stage = "coverage"
-        df_cov = coverage_data(edi_dictionary)
-    except Exception as exc:  # noqa
-        quarantine(filepath, [f"834 {stage} transformation failed: {exc}"])
+        coverages = coverage_data(edi_dictionary)
+    except EnrollmentDataError as exc:
+        (reject or quarantine)(filepath, [f"834 {stage} transformation failed: {exc}"])
         return None
 
-    return df_mem, df_tran, df_cov
+    return members, transactions, coverages

@@ -25,7 +25,10 @@ def member_update():
     transaction = {
         "ST": [{"ST02": "0001"}],
         "HEADER": [
-            {"BGN": [{"BGN02": "B1"}], "DTP": [{"DTP01": "303", "DTP03": "20260501"}]}
+            {
+                "BGN": [{"BGN02": "B1", "BGN08": "2"}],
+                "DTP": [{"DTP01": "303", "DTP03": "20260501"}],
+            }
         ],
         "DETAIL": [{"2000": [member]}],
     }
@@ -112,48 +115,8 @@ def test_coverage_dates_follow_qualifiers_and_identical_plan_rows_are_preserved(
     ]
 
 
-@pytest.mark.parametrize(
-    ("failed_stage", "reason_detail"),
-    [
-        ("member", "INS"),
-        ("transaction", "BGN"),
-        ("coverage", "day"),
-    ],
-    ids=["member", "transaction", "coverage"],
-)
-def test_transform_quarantines_once_and_stops_at_failed_stage(
-    monkeypatch, member_update, failed_stage, reason_detail
-):
-    filepath = "incoming/update.edi"
-    quarantined = []
+def test_missing_validated_tree_fields_propagate(member_update):
     transaction = member_update["data"]["ISA_LOOP"][0]["GS_LOOP"][0]["ST_LOOP"][0]
-    member = transaction["DETAIL"][0]["2000"][0]
-
-    def unexpected_stage(_):
-        pytest.fail("Continued after transformation failure")
-
-    if failed_stage == "member":
-        del member["INS"]
-        monkeypatch.setattr(transformations_834, "transaction_data", unexpected_stage)
-    elif failed_stage == "transaction":
-        del transaction["HEADER"][0]["BGN"]
-    else:
-        member["2300"] = [
-            {
-                "HD": [{"HD01": "024", "HD03": "HLT"}],
-                "DTP": [{"DTP01": "349", "DTP03": "20260230"}],
-            }
-        ]
-    if failed_stage != "coverage":
-        monkeypatch.setattr(transformations_834, "coverage_data", unexpected_stage)
-    monkeypatch.setattr(
-        transformations_834,
-        "quarantine",
-        lambda path, reasons: quarantined.append((path, reasons)),
-    )
-
-    assert transformations_834.transform_edi834_files(filepath, member_update) is None
-    [(source, [reason])] = quarantined
-    assert source == filepath
-    assert reason.startswith(f"834 {failed_stage} transformation failed:")
-    assert reason_detail in reason
+    del transaction["DETAIL"][0]["2000"][0]["INS"]
+    with pytest.raises(KeyError, match="INS"):
+        transformations_834.transform_edi834_files("update.edi", member_update)
