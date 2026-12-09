@@ -72,11 +72,17 @@ def insert_transactions(
     cursor.executemany(
         """
         INSERT INTO transaction_data (
-            transaction_index, source_file, isa_control, gs_control, st_control,
-            batch_reference, file_effective_date, delivery_id
+            transaction_index, source_file, isa_control, sender_id, receiver_id, gs_control,
+            group_sender_id, group_receiver_id, st_control, batch_reference, file_creation_date,
+            file_creation_time, file_effective_date, sponsor_name, sponsor_id_qualifier,
+            sponsor_id, payer_name, payer_id_qualifier, payer_id, delivery_id
         ) VALUES (
-            %(transaction_index)s, %(source_file)s, %(isa_control)s, %(gs_control)s,
-            %(st_control)s, %(batch_reference)s, %(file_effective_date)s, %(delivery_id)s
+            %(transaction_index)s, %(source_file)s, %(isa_control)s, %(sender_id)s,
+            %(receiver_id)s, %(gs_control)s, %(group_sender_id)s, %(group_receiver_id)s,
+            %(st_control)s, %(batch_reference)s, %(file_creation_date)s,
+            %(file_creation_time)s, %(file_effective_date)s, %(sponsor_name)s,
+            %(sponsor_id_qualifier)s, %(sponsor_id)s, %(payer_name)s, %(payer_id_qualifier)s,
+            %(payer_id)s, %(delivery_id)s
         )
         RETURNING transaction_id
         """,
@@ -95,7 +101,7 @@ def upsert_members(
     if not rows:
         return {}
 
-    optional_address = dict.fromkeys(
+    optional_fields = dict.fromkeys(
         (
             "address_line_1",
             "address_line_2",
@@ -103,6 +109,13 @@ def upsert_members(
             "state_code",
             "postal_code",
             "country_code",
+            "maintenance_reason_code",
+            "benefit_status_code",
+            "employment_status_code",
+            "employment_start_date",
+            "phone_number",
+            "birth_date",
+            "sex_code",
         )
     )
     cursor.executemany(
@@ -110,12 +123,17 @@ def upsert_members(
         INSERT INTO member_data (
             transaction_id, subscriber_id, edi_member_id, first_name, last_name, is_subscriber,
             relationship_code, maintenance_type, address_line_1, address_line_2,
-            city, state_code, postal_code, country_code, id_qualifier, id_namespace
+            city, state_code, postal_code, country_code, maintenance_reason_code,
+            benefit_status_code, employment_status_code, employment_start_date,
+            phone_number, birth_date, sex_code, id_qualifier, id_namespace
         ) SELECT
             %(transaction_id)s, %(subscriber_id)s, %(edi_member_id)s,
             %(first_name)s, %(last_name)s, %(is_subscriber)s,
             %(relationship_code)s, %(maintenance_type)s, %(address_line_1)s,
-            %(address_line_2)s, %(city)s, %(state_code)s, %(postal_code)s, %(country_code)s, %(id_qualifier)s, 'US-SSA'
+            %(address_line_2)s, %(city)s, %(state_code)s, %(postal_code)s, %(country_code)s,
+            %(maintenance_reason_code)s, %(benefit_status_code)s, %(employment_status_code)s,
+            %(employment_start_date)s, %(phone_number)s, %(birth_date)s, %(sex_code)s,
+            %(id_qualifier)s, 'US-SSA'
         WHERE NOT EXISTS (
             SELECT 1 FROM member_data WHERE edi_member_id = %(edi_member_id)s AND id_namespace IS NULL
         )
@@ -132,6 +150,13 @@ def upsert_members(
             is_subscriber = EXCLUDED.is_subscriber,
             relationship_code = EXCLUDED.relationship_code,
             maintenance_type = EXCLUDED.maintenance_type,
+            maintenance_reason_code = EXCLUDED.maintenance_reason_code,
+            benefit_status_code = COALESCE(EXCLUDED.benefit_status_code, member_data.benefit_status_code),
+            employment_status_code = COALESCE(EXCLUDED.employment_status_code, member_data.employment_status_code),
+            employment_start_date = COALESCE(EXCLUDED.employment_start_date, member_data.employment_start_date),
+            phone_number = COALESCE(EXCLUDED.phone_number, member_data.phone_number),
+            birth_date = COALESCE(EXCLUDED.birth_date, member_data.birth_date),
+            sex_code = COALESCE(EXCLUDED.sex_code, member_data.sex_code),
             address_line_1 = COALESCE(EXCLUDED.address_line_1, member_data.address_line_1),
             address_line_2 = CASE WHEN EXCLUDED.address_line_1 IS NULL
                 THEN member_data.address_line_2 ELSE EXCLUDED.address_line_2 END,
@@ -146,7 +171,7 @@ def upsert_members(
         """,
         (
             {
-                **optional_address,
+                **optional_fields,
                 **row,
                 "transaction_id": transaction_ids[row["transaction_index"]],
             }

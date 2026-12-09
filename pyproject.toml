@@ -24,3 +24,10 @@ dependencies = [
 [build-system]
 requires = ["uv_build>=0.12.5,<0.13.0"]
 build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "unit: isolated tests",
+    "integration: tests using real EDI, Pyx12, or PostgreSQL",
+]

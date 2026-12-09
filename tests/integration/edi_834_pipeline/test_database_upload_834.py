@@ -211,7 +211,7 @@ def test_coverage_batch_applies_mixed_changes_in_file_order(
     rows = postgres_connection.execute(
         """
         SELECT plan_description, coverage_tier, coverage_end_date, is_active,
-               t.isa_control
+               t.isa_control, t.sender_id
         FROM coverage_with_status c
         JOIN member_data m USING (member_id)
         JOIN transaction_data t ON m.transaction_id = t.transaction_id
@@ -219,7 +219,62 @@ def test_coverage_batch_applies_mixed_changes_in_file_order(
         """,
         (member_id,),
     ).fetchall()
-    assert rows == [("CORRECTED DENTAL", "EMP", date(2026, 2, 1), False, "000000010")]
+    assert rows == [
+        ("CORRECTED DENTAL", "EMP", date(2026, 2, 1), False, "000000010", "IMETRIS")
+    ]
+
+
+def test_source_fields_are_stored_and_optional_profile_survives_maintenance(
+    postgres_connection, tmp_path
+):
+    member = uuid4().hex[:9]
+    text = scenario_file("single_new_hire").read_text(encoding="ascii").replace(
+        "100200300", member
+    )
+    employment = "DTP*336*D8*20260101~\n"
+    contact = "PER*IP**EM*enrollment@example.test*TE*7345550101~\n"
+    birth = "DMG*D8*19920514*F~\n"
+    enrollment = tmp_path / "member-details.edi"
+    enrollment.write_text(
+        text.replace(f"REF*0F*{member}~\n", f"REF*0F*{member}~\n{employment}")
+        .replace("N3*123 TECH BLVD~", contact + "N3*123 TECH BLVD~")
+        .replace("SE*14*", "SE*16*"),
+        encoding="ascii",
+    )
+    run_edi834_pipeline(str(enrollment))
+
+    assert postgres_connection.execute(
+        """
+        SELECT receiver_id, group_sender_id, group_receiver_id, file_creation_date,
+               file_creation_time, sponsor_name, sponsor_id_qualifier, sponsor_id,
+               payer_name, payer_id_qualifier, payer_id
+        FROM transaction_data WHERE source_file = %s
+        """,
+        (str(enrollment),),
+    ).fetchall() == [
+        (
+            "CARRIER", "IMETRIS", "CARRIER", date(2026, 10, 15), "1000",
+            "IMETRIS CONSULTING", "FI", "111223344", "NATIONAL HEALTH", "FI", "999887766",
+        )
+    ]
+    query = """
+        SELECT maintenance_reason_code, benefit_status_code, employment_status_code,
+               employment_start_date, phone_number, birth_date, sex_code
+        FROM member_data WHERE edi_member_id = %s
+    """
+    profile = ("A", "FT", date(2026, 1, 1), "7345550101", date(1992, 5, 14), "F")
+    assert postgres_connection.execute(query, (member,)).fetchall() == [("28", *profile)]
+
+    change = tmp_path / "member-change.edi"
+    change.write_text(
+        text.replace("INS*Y*18*021*28*A***FT~", "INS*Y*18*001**A~")
+        .replace(birth, "")
+        .replace("HD*021", "HD*001")
+        .replace("SE*14*", "SE*13*"),
+        encoding="ascii",
+    )
+    run_edi834_pipeline(str(change))
+    assert postgres_connection.execute(query, (member,)).fetchall() == [(None, *profile)]
 
 
 def test_add_dependent_to_subscribers_existing_policy(postgres_connection, tmp_path):

@@ -32,10 +32,19 @@ def member_update():
         ],
         "DETAIL": [{"2000": [member]}],
     }
-    group = {"GS": [{"GS06": "1"}], "ST_LOOP": [transaction]}
+    group = {"GS": [{"GS02": "IMETRIS", "GS03": "CARRIER", "GS06": "1"}], "ST_LOOP": [transaction]}
     return {
         "source_file": "update.edi",
-        "data": {"ISA_LOOP": [{"ISA": [{"ISA13": "000000001"}], "GS_LOOP": [group]}]},
+        "data": {
+            "ISA_LOOP": [
+                {
+                    "ISA": [
+                        {"ISA06": "IMETRIS        ", "ISA08": "CARRIER        ", "ISA13": "000000001"}
+                    ],
+                    "GS_LOOP": [group],
+                }
+            ]
+        },
     }
 
 
@@ -53,7 +62,10 @@ def test_later_groups_and_transactions_keep_their_rows(member_update):
     (first,) = groups[0]["ST_LOOP"]
     groups[0]["ST_LOOP"].append({**first, "ST": [{"ST02": "0002"}]})
     groups.append(
-        {"GS": [{"GS06": "2"}], "ST_LOOP": [{**first, "ST": [{"ST02": "0003"}]}]}
+        {
+            "GS": [{**groups[0]["GS"][0], "GS06": "2"}],
+            "ST_LOOP": [{**first, "ST": [{"ST02": "0003"}]}],
+        }
     )
     first["DETAIL"][0]["2000"][0]["2300"] = [
         {

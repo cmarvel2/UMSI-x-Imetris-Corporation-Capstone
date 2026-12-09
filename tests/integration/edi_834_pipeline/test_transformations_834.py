@@ -31,30 +31,51 @@ def test_enrollment_outputs_preserve_transaction_member_and_plan_values(
     family = scenario_file("newborn_addition").read_text(encoding="ascii")
     # The child shares the subscriber ID and has a separate member ID.
     family = family.replace("REF*0F*444555667~", "REF*0F*444555666~")
+    staggered = scenario_file("staggered_coverage").read_text(encoding="ascii")
+    staggered = staggered.replace("*ZZ*IMETRIS        *", "*ZZ*SECOND SENDER  *", 1)
+    staggered = staggered.replace("GS*BE*IMETRIS*CARRIER*", "GS*BE*GROUPSEND*GROUPRECV*", 1)
     path = tmp_path / "batch.edi"
-    path.write_text(
-        family + scenario_file("staggered_coverage").read_text(encoding="ascii"),
-        encoding="ascii",
-    )
+    path.write_text(family + staggered, encoding="ascii")
     monkeypatch.setattr(
         database, "database_connection", lambda: pytest.fail("Valid file quarantined")
     )
     filepath, document = ingest_edi_files(str(path), validate_edi834)
     members, transactions, coverages = transform_edi834_files(filepath, document)
+    organizations = ("IMETRIS CONSULTING", "FI", "111223344", "NATIONAL HEALTH", "FI", "999887766")
     assert_rows(
         transactions,
         (
             "transaction_index",
             "source_file",
             "isa_control",
+            "sender_id",
             "gs_control",
             "st_control",
             "batch_reference",
             "file_effective_date",
+            "receiver_id",
+            "group_sender_id",
+            "group_receiver_id",
+            "file_creation_date",
+            "file_creation_time",
+            "sponsor_name",
+            "sponsor_id_qualifier",
+            "sponsor_id",
+            "payer_name",
+            "payer_id_qualifier",
+            "payer_id",
         ),
         [
-            (1, "batch.edi", "000000007", "7", "0007", "FILE007", date(2026, 10, 16)),
-            (2, "batch.edi", "000000008", "8", "0008", "FILE008", date(2026, 10, 16)),
+            (
+                1, "batch.edi", "000000007", "IMETRIS", "7", "0007", "FILE007",
+                date(2026, 10, 16), "CARRIER", "IMETRIS", "CARRIER", date(2026, 10, 16),
+                "0815", *organizations,
+            ),
+            (
+                2, "batch.edi", "000000008", "SECOND SENDER", "8", "0008", "FILE008",
+                date(2026, 10, 16), "CARRIER", "GROUPSEND", "GROUPRECV", date(2026, 10, 16),
+                "0830", *organizations,
+            ),
         ],
     )
     assert all(isinstance(row["is_subscriber"], bool) for row in members)
@@ -76,6 +97,13 @@ def test_enrollment_outputs_preserve_transaction_member_and_plan_values(
             "state_code",
             "postal_code",
             "country_code",
+            "maintenance_reason_code",
+            "benefit_status_code",
+            "employment_status_code",
+            "employment_start_date",
+            "phone_number",
+            "birth_date",
+            "sex_code",
         ),
         [
             (
@@ -83,7 +111,7 @@ def test_enrollment_outputs_preserve_transaction_member_and_plan_values(
                 "444555666",
                 "444555666",
                 "34",
-            "DAVID",
+                "DAVID",
                 "CHEN",
                 True,
                 "18",
@@ -94,30 +122,27 @@ def test_enrollment_outputs_preserve_transaction_member_and_plan_values(
                 "MI",
                 "48105",
                 None,
+                "28", "A", "FT", None, None, date(1989, 11, 2), "M",
             ),
             (
                 1,
                 "444555666",
                 "444555667",
                 "34",
-            "EMMA",
+                "EMMA",
                 "CHEN",
                 False,
                 "19",
                 "021",
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                None, None, None, None, None, None,
+                "02", "A", None, None, None, date(2026, 10, 10), "F",
             ),
             (
                 2,
                 "777888999",
                 "777888999",
                 "34",
-            "MIN",
+                "MIN",
                 "KIM",
                 True,
                 "18",
@@ -128,6 +153,7 @@ def test_enrollment_outputs_preserve_transaction_member_and_plan_values(
                 "MI",
                 "48226",
                 None,
+                "28", "A", "FT", None, None, date(1995, 2, 28), "M",
             ),
         ],
     )
