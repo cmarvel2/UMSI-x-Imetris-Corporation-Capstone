@@ -403,6 +403,58 @@ def test_repeated_or_unmatched_change_is_quarantined_without_partial_update(
     assert reason_fragment in reason
 
 
+@pytest.mark.parametrize("conflict", [True, False], ids=["different-people", "same-person"])
+def test_repeated_member_additions_require_consistent_identity(
+    postgres_connection, tmp_path, conflict
+):
+    text = scenario_file("qc_anomalies").read_text(encoding="ascii")
+    additions, termination = text.split("INS*Y*18*024", 1)
+    header, first, second = additions.split("INS*Y*18*021")
+    person = uuid4().hex[:9]
+    second = second.replace("STANDARD HMO", "SECOND HMO")
+    if not conflict:
+        second = second.replace("PATEL*ANITA*K", "TAYLOR*ROBERT*E").replace(
+            "19940618*F", "19791201*M"
+        )
+    path = tmp_path / "repeat-member.edi"
+    path.write_text(
+        f"{header}INS*Y*18*021{first}INS*Y*18*021{second}"
+        .replace("999112222", person)
+        .replace("MI*4819~", "MI*48190~")
+        + "SE*21*" + termination.split("SE*29*", 1)[1],
+        encoding="ascii",
+    )
+    delivery = uuid4()
+
+    run_edi834_pipeline(str(path), delivery_id=delivery)
+
+    records = postgres_connection.execute(
+        """
+        SELECT edi_member_id, plan_description
+        FROM transaction_data JOIN member_data USING (transaction_id)
+        JOIN coverage_data USING (member_id)
+        WHERE delivery_id = %s ORDER BY plan_description
+        """,
+        (delivery,),
+    ).fetchall()
+    rejected = postgres_connection.execute(
+        "SELECT quarantine_reason FROM quarantine_table WHERE delivery_id = %s",
+        (delivery,),
+    ).fetchall()
+    if conflict:
+        assert records == []
+        assert postgres_connection.execute(
+            "SELECT count(*) FROM transaction_data WHERE delivery_id = %s", (delivery,)
+        ).fetchone() == (0,)
+        assert postgres_connection.execute(
+            "SELECT count(*) FROM member_data WHERE edi_member_id = %s", (person,)
+        ).fetchone() == (0,)
+        assert rejected == [(["Conflicting identity details for member records 1 and 2."],)]
+    else:
+        assert records == [(person, "SECOND HMO"), (person, "STANDARD HMO")]
+        assert rejected == []
+
+
 def test_supplied_family_loads_without_coverage_references(postgres_connection):
     path = scenario_file("clean_family")
     delivery = uuid4()

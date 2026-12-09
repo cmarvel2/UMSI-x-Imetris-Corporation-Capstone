@@ -224,8 +224,10 @@ def upload_edi834(
     source_file: str | None = None,
 ) -> None:
     """Apply one feed's enrollment changes in a single database transaction."""
-    for member in members:
-        if not member["edi_member_id"]:
+    addition_identities = {}
+    for position, member in enumerate(members, 1):
+        member_id = member["edi_member_id"]
+        if not member_id:
             raise EnrollmentMatchError("Member is missing an NM109 identifier.")
         if member["id_qualifier"] != "34":
             raise EnrollmentMatchError(
@@ -235,6 +237,25 @@ def upload_edi834(
             raise EnrollmentMatchError(
                 f"Unsupported member maintenance type {member['maintenance_type']}."
             )
+        if member["maintenance_type"] != "021":
+            continue
+
+        # All supported member IDs share qualifier 34 and the US-SSA namespace.
+        identity = addition_identities.setdefault(member_id, {})
+        identity_details = (
+            ("first_name", (member.get("first_name") or "").strip().casefold()),
+            ("last_name", (member.get("last_name") or "").strip().casefold()),
+            ("birth_date", member.get("birth_date")),
+        )
+        for field, value in identity_details:
+            if not value:
+                continue
+            previous, previous_position = identity.setdefault(field, (value, position))
+            if previous != value:
+                raise EnrollmentMatchError(
+                    f"Conflicting identity details for member records {previous_position} and {position}."
+                )
+
     for coverage in coverages:
         action = coverage["maintenance_type"]
         if action == "021" and not (
